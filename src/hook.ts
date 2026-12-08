@@ -1,6 +1,14 @@
+import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { isTakenOver, readTurnPointer, readWorkerOrNull, writeTurnResultOnce } from "./store.ts";
-import type { TurnOutcome, TurnResult } from "./types.ts";
+import {
+  appendMessage,
+  isTakenOver,
+  readTurnPointer,
+  readWorkerOrNull,
+  writeTurnResultOnce,
+} from "./store.ts";
+import type { AgentMessage, TurnOutcome, TurnResult, WorkerRecord } from "./types.ts";
 
 export type HookKind = "claude-stop" | "codex-stop" | "agy-stop";
 
@@ -189,6 +197,50 @@ async function withStateDirEnv<T>(env: NodeJS.ProcessEnv, fn: () => Promise<T>):
   }
 }
 
+function completionPreview(result: TurnResult): string {
+  const source = result.assistantText.trim() || result.reason?.trim() || "(no output)";
+  return source.replace(/\s+/g, " ").trim().slice(0, 240);
+}
+
+export async function notifyParentCompletion(
+  worker: WorkerRecord,
+  result: TurnResult,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<void> {
+  const preview = completionPreview(result);
+  const message: AgentMessage = {
+    version: 1,
+    id: randomBytes(8).toString("hex"),
+    from: worker.name,
+    to: worker.parentName?.trim() || "coordinator",
+    body: `[turn ${result.seq} ${result.outcome}] ${preview}`,
+    sessionId: worker.parentSessionId,
+    createdAt: Date.now(),
+  };
+  await appendMessage(message).catch(() => undefined);
+
+  const threadId = worker.parentThreadId?.trim();
+  if (worker.notifyParent !== false && worker.parentAgent === "codex" && threadId) {
+    const codexBin =
+      env.REX_AGENTS_CODEX?.trim() || process.env.REX_AGENTS_CODEX?.trim() || "codex";
+    const wakeupMessage = `[rex-agents] Worker ${worker.name} (${worker.agent}) finished turn ${result.seq} (${result.outcome}): ${preview}`;
+    await new Promise<void>((resolvePromise) => {
+      try {
+        execFile(
+          codexBin,
+          ["queue", "--thread", threadId, "--message", wakeupMessage],
+          { encoding: "utf8", timeout: 5_000, maxBuffer: 1024 * 1024 },
+          () => {
+            resolvePromise();
+          },
+        );
+      } catch {
+        resolvePromise();
+      }
+    });
+  }
+}
+
 export async function handleStopHook(
   kind: HookKind,
   stdinText: string,
@@ -286,6 +338,10 @@ export async function handleStopHook(
     };
 
     const written = await writeTurnResultOnce(result);
-    return written ? { written: true } : { written: false, reason: "already-written" };
+    if (written) {
+      await notifyParentCompletion(worker, result, env);
+      return { written: true };
+    }
+    return { written: false, reason: "already-written" };
   });
 }

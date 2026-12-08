@@ -7,6 +7,7 @@ import {
   closeWorker,
   delegateWorker,
   inspectWorker,
+  listAvailableHosts,
   listSessionWorkers,
   sendToWorker,
   takeoverWorker,
@@ -123,6 +124,7 @@ function formatWorkersTable(workers: readonly WorkerRecord[]): string {
     .map((w) => {
       const branch = w.worktree?.branch ?? w.continuedWorktree?.branch;
       const parts = [w.id.slice(0, 12), `${w.name} [${w.agent}]`, w.status, w.layout, w.lifecycle];
+      if (w.host) parts.push(`host=${w.host}`);
       if (branch) parts.push(`branch=${branch}`);
       if (w.waiting) parts.push(`waiting:${w.waiting.kind}`);
       return parts.join("  ");
@@ -156,7 +158,8 @@ function usage(): string {
     "  run <agent> <task...>                Spawn an agent worker (claude|codex|pi|agy)",
     "    --name <name> --persistent --access <write|inspect|read> --layout <drawer|split|tab>",
     "    --visible --worktree --bg --keep-open --model <m> --effort <level>",
-    "    --continue <worker> --cwd <dir> --timeout <sec> --json",
+    "    --continue <worker> --cwd <dir> --timeout <sec> --host <label> --no-notify --json",
+    "  hosts                                List configured remote Rex hosts (--json)",
     "  send <worker> <message...>           Send follow-up prompt (--bg --timeout <sec> --json)",
     "  list                                 List workers (--all --session <id> --json)",
     "  wait <worker...>                     Wait for workers (--timeout <sec> --json)",
@@ -188,8 +191,18 @@ export async function main(argv: string[]): Promise<void> {
     case "run": {
       const { flags, positionals } = parseArgs(
         rest,
-        new Set(["name", "access", "layout", "model", "effort", "continue", "cwd", "timeout"]),
-        new Set(["persistent", "visible", "worktree", "bg", "keep-open", "json"]),
+        new Set([
+          "name",
+          "access",
+          "layout",
+          "model",
+          "effort",
+          "continue",
+          "cwd",
+          "timeout",
+          "host",
+        ]),
+        new Set(["persistent", "visible", "worktree", "bg", "keep-open", "no-notify", "json"]),
       );
       const [rawAgent, ...taskParts] = positionals;
       const task = taskParts.join(" ").trim();
@@ -204,6 +217,7 @@ export async function main(argv: string[]): Promise<void> {
       const model = stringFlag(flags, "model");
       const continueFrom = stringFlag(flags, "continue");
       const cwd = stringFlag(flags, "cwd");
+      const host = stringFlag(flags, "host");
       const timeoutSeconds = numberFlag(flags, "timeout");
 
       const report = await delegateWorker({
@@ -221,6 +235,8 @@ export async function main(argv: string[]): Promise<void> {
         ...(rawEffort !== undefined ? { effort: parseSchema(EffortLevel, rawEffort) } : {}),
         ...(continueFrom !== undefined ? { continueFrom } : {}),
         ...(cwd !== undefined ? { cwd } : {}),
+        ...(host !== undefined ? { host } : {}),
+        ...(boolFlag(flags, "no-notify") ? { notifyParent: false } : {}),
         ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
       });
 
@@ -228,6 +244,26 @@ export async function main(argv: string[]): Promise<void> {
         printJson(report);
       } else {
         printLine(report.formatted);
+      }
+      return;
+    }
+
+    case "hosts": {
+      const { flags } = parseArgs(rest, new Set(), new Set(["json"]));
+      const hosts = await listAvailableHosts();
+      if (boolFlag(flags, "json")) {
+        printJson(hosts);
+      } else if (hosts.length === 0) {
+        printLine("No remote Rex hosts configured.");
+      } else {
+        printLine(
+          hosts
+            .map((h) => {
+              const endpoints = h.endpoints.length > 0 ? `  ${h.endpoints.join(", ")}` : "";
+              return `${h.label}  ${h.id}${endpoints}`;
+            })
+            .join("\n"),
+        );
       }
       return;
     }
@@ -300,8 +336,9 @@ export async function main(argv: string[]): Promise<void> {
       const out = [
         `${result.worker.name} [${result.worker.agent}] (${result.worker.id})`,
         `status=${result.worker.status} layout=${result.worker.layout} lifecycle=${result.worker.lifecycle} turn=${result.worker.turnSeq}`,
-        `cwd=${result.worker.cwd}`,
       ];
+      if (result.worker.host) out.push(`host=${result.worker.host}`);
+      if (result.worker.cwd) out.push(`cwd=${result.worker.cwd}`);
       if (result.diffStat) out.push("", "Diff stat:", result.diffStat);
       if (result.latestResult) {
         out.push(

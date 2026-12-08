@@ -196,6 +196,10 @@ describe("MCP stdio JSON-RPC server", () => {
         calls.push({ fn: "waitForWorkers", args: { queries, options } });
         return [{ worker, result: makeTurnResult(), inbox: [], formatted: "Wait OK" }];
       },
+      listAvailableHosts: async () => {
+        calls.push({ fn: "listAvailableHosts", args: null });
+        return [{ id: "host-fedora", label: "Fedora", endpoints: ["ssh://fedora"] }];
+      },
       listSessionWorkers: async (options) => {
         calls.push({ fn: "listSessionWorkers", args: options });
         return [worker];
@@ -314,6 +318,29 @@ describe("MCP stdio JSON-RPC server", () => {
           arguments: { operation: "inbox", from: "worker-1", markRead: false },
         },
       },
+      {
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: {
+          name: "rex_worker_control",
+          arguments: { operation: "hosts" },
+        },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        params: {
+          name: "rex_delegate",
+          arguments: {
+            agent: "codex",
+            task: "Build on Linux",
+            host: "Fedora",
+            notifyParent: false,
+          },
+        },
+      },
     ];
 
     const responses = await runSession(
@@ -321,7 +348,7 @@ describe("MCP stdio JSON-RPC server", () => {
       fakeDeps,
     );
 
-    expect(responses).toHaveLength(10);
+    expect(responses).toHaveLength(12);
     const byId = new Map<string | number | null, JsonRpcResponse>();
     for (const resp of responses) byId.set(resp.id, resp);
 
@@ -360,6 +387,20 @@ describe("MCP stdio JSON-RPC server", () => {
     expect(textOf(8)).toContain("Closed worker");
     expect(textOf(9)).toContain("Sent message msg0001");
     expect(textOf(10)).toBe("coordinator->worker-1: ping");
+    expect(textOf(11)).toContain("Fedora [id=host-fedora] (ssh://fedora)");
+    expect(textOf(12)).toBe("Delegated OK");
+    expect(calls.at(-1)).toEqual({
+      fn: "delegateWorker",
+      args: {
+        agent: "codex",
+        task: "Build on Linux",
+        lifecycle: "ephemeral",
+        access: "write",
+        layout: "drawer",
+        host: "Fedora",
+        notifyParent: false,
+      },
+    });
   });
 
   it("returns proper JSON-RPC errors for malformed JSON, unknown method/tool, invalid params, and tool failures", async () => {

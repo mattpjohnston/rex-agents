@@ -13,13 +13,14 @@ export interface AdapterLaunchOptions {
   access: AccessMode;
   prompt: string;
   promptFile: string;
-  cwd: string;
+  cwd?: string;
   sessionDir: string;
   depth: number;
   model?: string | null;
   effort?: EffortLevel | null;
   continueSessionId?: string | null;
   rexAgentsBin?: string;
+  remote?: boolean;
 }
 
 export interface AdapterLaunchSpec {
@@ -76,6 +77,20 @@ function wrapWithEnv(options: AdapterLaunchOptions, cliArgs: string[]): AdapterL
     argv: ["/usr/bin/env", ...envEntries, ...cliArgs],
     env,
   };
+}
+
+function wrapRemoteLaunch(cwd: string | undefined, cliArgs: string[]): AdapterLaunchSpec {
+  const execCmd = `exec ${cliArgs.map(shellQuote).join(" ")}`;
+  const trimmedCwd = cwd?.trim();
+  const script = trimmedCwd ? `cd -- ${shellQuote(trimmedCwd)} && ${execCmd}` : execCmd;
+  return {
+    argv: ["/bin/sh", "-lc", script],
+    env: {},
+  };
+}
+
+function finalizeLaunch(options: AdapterLaunchOptions, cliArgs: string[]): AdapterLaunchSpec {
+  return options.remote ? wrapRemoteLaunch(options.cwd, cliArgs) : wrapWithEnv(options, cliArgs);
 }
 
 function mapClaudeOrAgyEffort(effort: EffortLevel): "low" | "medium" | "high" | "xhigh" | "max" {
@@ -151,13 +166,10 @@ const claudeAdapter: AgentAdapter = {
   envBinKey: "REX_AGENTS_CLAUDE",
   supportsNativeQueue: false,
   buildLaunch(options, binPath) {
-    const args: string[] = [
-      binPath,
-      "--name",
-      options.name,
-      "--settings",
-      buildClaudeSettings(options.rexAgentsBin),
-    ];
+    const args: string[] = [binPath, "--name", options.name];
+    if (!options.remote) {
+      args.push("--settings", buildClaudeSettings(options.rexAgentsBin));
+    }
 
     if (options.access === "read") {
       args.push("--permission-mode", "plan", "--disallowed-tools", "Edit,Write,NotebookEdit,Bash");
@@ -175,13 +187,13 @@ const claudeAdapter: AgentAdapter = {
       args.push("--resume", options.continueSessionId, "--fork-session");
     }
 
-    if (canPassInlinePrompt(options.prompt, ["-"])) {
+    if (options.remote || canPassInlinePrompt(options.prompt, ["-"])) {
       args.push("--", options.prompt);
     } else {
       args.push(promptFileInstruction(options.promptFile));
     }
 
-    return Promise.resolve(wrapWithEnv(options, args));
+    return Promise.resolve(finalizeLaunch(options, args));
   },
 };
 
@@ -214,12 +226,20 @@ const codexAdapter: AgentAdapter = {
       }
     }
 
-    const promptArg = canPassInlinePrompt(options.prompt, ["-"])
-      ? options.prompt
-      : promptFileInstruction(options.promptFile);
-    args.push(promptArg);
+    if (options.remote) {
+      if (options.prompt.startsWith("-")) {
+        args.push("--", options.prompt);
+      } else {
+        args.push(options.prompt);
+      }
+    } else {
+      const promptArg = canPassInlinePrompt(options.prompt, ["-"])
+        ? options.prompt
+        : promptFileInstruction(options.promptFile);
+      args.push(promptArg);
+    }
 
-    return Promise.resolve(wrapWithEnv(options, args));
+    return Promise.resolve(finalizeLaunch(options, args));
   },
   buildQueueArgv(sessionId, message, binPath) {
     return [binPath, "queue", "--thread", sessionId, "--message", message];
@@ -248,12 +268,13 @@ const agyAdapter: AgentAdapter = {
       args.push("-r", options.continueSessionId);
     }
 
-    const promptArg = canPassInlinePrompt(options.prompt, [])
-      ? options.prompt
-      : promptFileInstruction(options.promptFile);
+    const promptArg =
+      options.remote || canPassInlinePrompt(options.prompt, [])
+        ? options.prompt
+        : promptFileInstruction(options.promptFile);
     args.push("-i", promptArg);
 
-    return Promise.resolve(wrapWithEnv(options, args));
+    return Promise.resolve(finalizeLaunch(options, args));
   },
 };
 
@@ -263,15 +284,17 @@ const piAdapter: AgentAdapter = {
   envBinKey: "REX_AGENTS_PI",
   supportsNativeQueue: false,
   buildLaunch(options, binPath) {
-    const args: string[] = [
-      binPath,
-      "--session-dir",
-      options.sessionDir,
-      "--name",
-      options.name,
-      "-e",
-      PI_REPORTER_PATH,
-    ];
+    const args: string[] = options.remote
+      ? [binPath, "--name", options.name]
+      : [
+          binPath,
+          "--session-dir",
+          options.sessionDir,
+          "--name",
+          options.name,
+          "-e",
+          PI_REPORTER_PATH,
+        ];
 
     if (options.access === "read") {
       args.push("--tools", "read,grep,find,ls", "--no-mcp");
@@ -299,13 +322,13 @@ const piAdapter: AgentAdapter = {
       args.push("--fork", options.continueSessionId);
     }
 
-    if (canPassInlinePrompt(options.prompt, ["@", "/"])) {
+    if (options.remote || canPassInlinePrompt(options.prompt, ["@", "/"])) {
       args.push("--", options.prompt);
     } else {
       args.push(`@${options.promptFile}`);
     }
 
-    return Promise.resolve(wrapWithEnv(options, args));
+    return Promise.resolve(finalizeLaunch(options, args));
   },
 };
 
@@ -320,7 +343,16 @@ export async function buildAdapterLaunch(
   options: AdapterLaunchOptions,
 ): Promise<AdapterLaunchSpec> {
   const adapter = ADAPTERS[options.agent];
+  if (options.remote) {
+    return adapter.buildLaunch(options, adapter.defaultBin);
+  }
   const configuredBin = process.env[adapter.envBinKey]?.trim();
   const binPath = await findExecutable(configuredBin || adapter.defaultBin);
   return adapter.buildLaunch(options, binPath);
+}
+
+export function buildRemoteAdapterLaunch(
+  options: AdapterLaunchOptions,
+): Promise<AdapterLaunchSpec> {
+  return buildAdapterLaunch({ ...options, remote: true });
 }

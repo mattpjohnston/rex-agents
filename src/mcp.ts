@@ -3,12 +3,14 @@ import type { Readable, Writable } from "node:stream";
 import { Type, type Static, type TSchema } from "typebox";
 import { Value } from "typebox/value";
 import { formatMessages, readAgentInbox, sendAgentMessage } from "./messages.ts";
+import type { RexHostInfo } from "./rex.ts";
 import {
   cancelWorker,
   changeWorkerLayout,
   closeWorker,
   delegateWorker,
   inspectWorker,
+  listAvailableHosts,
   listSessionWorkers,
   sendToWorker,
   waitForWorkers,
@@ -80,6 +82,7 @@ export interface McpDeps {
     queries: readonly string[],
     options?: { timeoutSeconds?: number },
   ) => Promise<TurnOutcomeReport[]>;
+  listAvailableHosts: () => Promise<RexHostInfo[]>;
   listSessionWorkers: (options?: {
     sessionId?: string | null;
     includeTerminal?: boolean;
@@ -138,6 +141,14 @@ export const RexDelegateSchema = Type.Object(
     ),
     cwd: Type.Optional(Type.String({ minLength: 1 })),
     timeoutSeconds: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),
+    host: Type.Optional(
+      Type.String({ minLength: 1, description: "Remote Rex host label to offload execution to" }),
+    ),
+    notifyParent: Type.Optional(
+      Type.Boolean({
+        description: "Notify/wake parent session when worker finishes a turn",
+      }),
+    ),
   },
   { additionalProperties: false },
 );
@@ -163,6 +174,7 @@ export const RexWorkerControlSchema = Type.Object(
       Type.Literal("cancel"),
       Type.Literal("close"),
       Type.Literal("layout"),
+      Type.Literal("hosts"),
     ]),
     worker: Type.Optional(Type.String({ minLength: 1 })),
     workers: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })),
@@ -201,7 +213,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: "rex_worker_control",
-    description: "List, wait on, inspect, cancel, close, or change layout of Rex agent workers.",
+    description:
+      "List, wait on, inspect, cancel, close, change layout of Rex agent workers, or list remote Rex hosts.",
     inputSchema: RexWorkerControlSchema,
   },
   {
@@ -262,9 +275,20 @@ function formatWorkerList(workers: readonly WorkerRecord[]): string {
         `layout=${w.layout}`,
         `lifecycle=${w.lifecycle}`,
       ];
+      if (w.host) parts.push(`host=${w.host}`);
       if (branch) parts.push(`branch=${branch}`);
       if (w.waiting) parts.push(`waiting=${w.waiting.kind}`);
       return parts.join(" · ");
+    })
+    .join("\n");
+}
+
+function formatHostList(hosts: readonly RexHostInfo[]): string {
+  if (hosts.length === 0) return "No remote Rex hosts configured.";
+  return hosts
+    .map((h) => {
+      const endpoints = h.endpoints.length > 0 ? ` (${h.endpoints.join(", ")})` : "";
+      return `${h.label} [id=${h.id}]${endpoints}`;
     })
     .join("\n");
 }
@@ -280,8 +304,9 @@ function formatInspection(data: {
   const lines = [
     `Worker: ${worker.name} [${worker.agent}] (${worker.id})`,
     `Status: ${worker.status} · layout=${worker.layout} · lifecycle=${worker.lifecycle} · turn=${worker.turnSeq}`,
-    `CWD: ${worker.cwd}`,
   ];
+  if (worker.host) lines.push(`Host: ${worker.host}`);
+  if (worker.cwd) lines.push(`CWD: ${worker.cwd}`);
   if (branch) lines.push(`Branch: ${branch}`);
   if (worker.rex) {
     lines.push(
@@ -314,6 +339,7 @@ const DEFAULT_DEPS: McpDeps = {
   delegateWorker,
   sendToWorker,
   waitForWorkers,
+  listAvailableHosts,
   listSessionWorkers,
   inspectWorker,
   cancelWorker,
@@ -346,6 +372,8 @@ async function callTool(name: string, rawArgs: unknown, deps: McpDeps): Promise<
         ...(args.continueFrom !== undefined ? { continueFrom: args.continueFrom } : {}),
         ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
         ...(args.timeoutSeconds !== undefined ? { timeoutSeconds: args.timeoutSeconds } : {}),
+        ...(args.host !== undefined ? { host: args.host } : {}),
+        ...(args.notifyParent !== undefined ? { notifyParent: args.notifyParent } : {}),
       };
       const report = await deps.delegateWorker(input);
       return textResult(report.formatted);
@@ -420,6 +448,10 @@ async function callTool(name: string, rawArgs: unknown, deps: McpDeps): Promise<
           return textResult(
             `Moved worker ${worker.name} (${worker.id}) to layout=${worker.layout}.`,
           );
+        }
+        case "hosts": {
+          const hosts = await deps.listAvailableHosts();
+          return textResult(formatHostList(hosts));
         }
       }
       break;

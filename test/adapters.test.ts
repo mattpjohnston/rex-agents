@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   ADAPTERS,
   buildAdapterLaunch,
+  buildRemoteAdapterLaunch,
   findExecutable,
   type AdapterLaunchOptions,
 } from "../src/adapters.ts";
@@ -431,5 +432,87 @@ describe("pi adapter", () => {
       "/stub/pi",
     );
     expect(stripEnvPrefix(nulPromptSpec.argv).cliArgs.at(-1)).toBe(`@${opts.promptFile}`);
+  });
+});
+
+describe("remote adapter launch", () => {
+  it("builds /bin/sh -lc launch with bare CLIs, cd -- cwd, clean flags, and zero local paths", async () => {
+    process.env.PATH = "";
+    process.env.REX_AGENTS_CLAUDE = "/local/only/claude";
+
+    const claudeSpec = await buildAdapterLaunch(
+      makeOptions({
+        agent: "claude",
+        access: "read",
+        model: "claude-sonnet-4-6",
+        effort: "high",
+        continueSessionId: "sess-remote-1",
+        cwd: "/home/matt/my repo",
+        prompt: "Audit the API",
+        remote: true,
+      }),
+    );
+
+    expect(claudeSpec.env).toEqual({});
+    expect(claudeSpec.argv.slice(0, 2)).toEqual(["/bin/sh", "-lc"]);
+    const claudeScript = claudeSpec.argv[2] ?? "";
+    expect(claudeScript).toBe(
+      "cd -- '/home/matt/my repo' && exec 'claude' '--name' 'worker-alpha' '--permission-mode' 'plan' '--disallowed-tools' 'Edit,Write,NotebookEdit,Bash' '--model' 'claude-sonnet-4-6' '--effort' 'high' '--resume' 'sess-remote-1' '--fork-session' '--' 'Audit the API'",
+    );
+    expect(claudeScript).not.toContain("REX_AGENTS_STATE_DIR");
+    expect(claudeScript).not.toContain("--settings");
+    expect(claudeScript).not.toContain("rex-agents.mjs");
+    expect(claudeScript).not.toContain(stateRoot);
+
+    const piSpec = await buildRemoteAdapterLaunch(
+      makeOptions({
+        agent: "pi",
+        access: "inspect",
+        model: "anthropic/claude-sonnet-4-6",
+        effort: "max",
+        continueSessionId: "pi-remote-2",
+        cwd: "",
+        prompt: "Check logs",
+      }),
+    );
+    expect(piSpec.env).toEqual({});
+    expect(piSpec.argv).toEqual([
+      "/bin/sh",
+      "-lc",
+      "exec 'pi' '--name' 'worker-alpha' '--exclude-tools' 'edit,write' '--provider' 'anthropic' '--model' 'claude-sonnet-4-6' '--thinking' 'xhigh' '--fork' 'pi-remote-2' '--' 'Check logs'",
+    ]);
+    expect(piSpec.argv[2]).not.toContain("pi-reporter.ts");
+    expect(piSpec.argv[2]).not.toContain("--session-dir");
+
+    const codexSpec = await buildRemoteAdapterLaunch(
+      makeOptions({
+        agent: "codex",
+        access: "write",
+        model: "gpt-5.4",
+        effort: "high",
+        cwd: "/srv/app",
+        prompt: "Run tests",
+      }),
+    );
+    expect(codexSpec.argv).toEqual([
+      "/bin/sh",
+      "-lc",
+      "cd -- '/srv/app' && exec 'codex' '-s' 'workspace-write' '-a' 'on-request' '-m' 'gpt-5.4' '-c' 'model_reasoning_effort=\"high\"' 'Run tests'",
+    ]);
+
+    const agySpec = await buildRemoteAdapterLaunch(
+      makeOptions({
+        agent: "agy",
+        access: "read",
+        effort: "medium",
+        cwd: undefined,
+        prompt: "Summarize diff",
+      }),
+    );
+    expect(agySpec.argv).toEqual([
+      "/bin/sh",
+      "-lc",
+      "exec 'agy' '--mode' 'plan' '--effort' 'medium' '-i' 'Summarize diff'",
+    ]);
   });
 });

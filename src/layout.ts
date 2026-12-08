@@ -74,7 +74,10 @@ export async function openWorkerPane(options: {
   label: string;
   cwd: string;
   argv: string[];
+  host?: string | null;
 }): Promise<{ location: RexLocation; actualLayout: LayoutMode }> {
+  const host = options.host?.trim() || null;
+
   const openTab = async (afterWindowId: string | null) => {
     const location = await openAdjacentTab({
       sessionId: options.sessionId,
@@ -83,9 +86,14 @@ export async function openWorkerPane(options: {
       cwd: options.cwd,
       keepOpen: options.keepOpen,
       argv: options.argv,
+      host,
     });
     return { location, actualLayout: "tab" as const };
   };
+
+  if (host) {
+    return openTab(null);
+  }
 
   if (options.layout === "tab") {
     return openTab(options.parentWindowId);
@@ -170,27 +178,29 @@ function findAnchorBlock(
   view: SessionView | null,
   worker: WorkerRecord,
   currentBlockId: string,
+  host: string | null,
 ): { windowId: string | null; anchorBlockId: string | null } {
+  const localParentWindowId = host ? null : worker.parentWindowId;
+  const localParentBlockId = host ? null : worker.parentBlockId;
   const parentWin =
-    findWindowById(view, worker.parentWindowId) ??
-    findWindowById(view, view?.activeWindowId ?? null);
+    findWindowById(view, localParentWindowId) ?? findWindowById(view, view?.activeWindowId ?? null);
   const tiled = tiledBlocksInWindow(parentWin);
-  if (worker.parentBlockId && worker.parentBlockId !== currentBlockId) {
+  if (localParentBlockId && localParentBlockId !== currentBlockId) {
     if (
       !view ||
-      tiled.includes(worker.parentBlockId) ||
-      findWindowByBlock(view, worker.parentBlockId)
+      tiled.includes(localParentBlockId) ||
+      findWindowByBlock(view, localParentBlockId)
     ) {
       return {
         windowId:
-          findWindowByBlock(view, worker.parentBlockId)?.windowId ?? worker.parentWindowId ?? null,
-        anchorBlockId: worker.parentBlockId,
+          findWindowByBlock(view, localParentBlockId)?.windowId ?? localParentWindowId ?? null,
+        anchorBlockId: localParentBlockId,
       };
     }
   }
   const fallback = tiled.find((id) => id !== currentBlockId) ?? null;
   return {
-    windowId: parentWin?.windowId ?? worker.parentWindowId ?? null,
+    windowId: parentWin?.windowId ?? localParentWindowId ?? null,
     anchorBlockId: fallback,
   };
 }
@@ -203,14 +213,15 @@ export async function switchWorkerLayout(
   if (!worker.rex) {
     throw new Error(`Worker "${worker.name}" has no active Rex pane`);
   }
-  const current = await locateBlock(worker.rex.blockId, worker.rex.sessionId);
+  const host = worker.host?.trim() || worker.rex.host?.trim() || null;
+  const current = await locateBlock(worker.rex.blockId, worker.rex.sessionId, host);
   if (!current) {
     throw new Error(`Rex pane for worker "${worker.name}" is closed`);
   }
 
   const focus = options?.focus ?? true;
   const sessionId = current.sessionId;
-  const view = await sessionView(sessionId).catch(() => null);
+  const view = await sessionView(sessionId, host).catch(() => null);
   const currentWin = findWindowByBlock(view, current.blockId);
   const currentLayer = currentWin?.layers.find((l) =>
     l.blocks.some((b) => b.blockId === current.blockId),
@@ -219,6 +230,7 @@ export async function switchWorkerLayout(
     view,
     worker,
     current.blockId,
+    host,
   );
 
   if (targetLayout === "drawer") {
@@ -232,7 +244,9 @@ export async function switchWorkerLayout(
           layer.state !== "minimized" &&
           layer.layerId !== keepLayerId
         ) {
-          await setLayerState(sessionId, layer.layerId, "minimized", false).catch(() => undefined);
+          await setLayerState(sessionId, layer.layerId, "minimized", false, host).catch(
+            () => undefined,
+          );
         }
       }
     };
@@ -242,7 +256,7 @@ export async function switchWorkerLayout(
       (!targetWindowId || current.windowId === targetWindowId)
     ) {
       await minimizeOtherDrawers(currentLayer.layerId);
-      await setLayerState(sessionId, currentLayer.layerId, "normal", focus);
+      await setLayerState(sessionId, currentLayer.layerId, "normal", focus, host);
       return {
         location: { ...current, layerId: currentLayer.layerId },
         layout: "drawer",
@@ -259,20 +273,22 @@ export async function switchWorkerLayout(
         direction: "horizontal",
         side: "after",
         ratio: 0.58,
+        host,
       });
     }
 
-    const layerId = await floatBlock(sessionId, current.blockId, DRAWER_BOUNDS);
+    const layerId = await floatBlock(sessionId, current.blockId, DRAWER_BOUNDS, host);
     if (layerId) {
-      await setLayerState(sessionId, layerId, "normal", focus).catch(() => undefined);
+      await setLayerState(sessionId, layerId, "normal", focus, host).catch(() => undefined);
     } else if (focus) {
       await focusBlock(current).catch(() => undefined);
     }
-    const located = (await locateBlock(current.blockId, sessionId).catch(() => null)) ?? {
+    const located = (await locateBlock(current.blockId, sessionId, host).catch(() => null)) ?? {
       sessionId,
       windowId: targetWindowId,
       blockId: current.blockId,
       layerId,
+      ...(host ? { host } : {}),
     };
     return { location: located, layout: "drawer" };
   }
@@ -288,12 +304,14 @@ export async function switchWorkerLayout(
       direction: "horizontal",
       side: "after",
       ratio: 0.58,
+      host,
     });
-    const located = (await locateBlock(current.blockId, sessionId).catch(() => null)) ?? {
+    const located = (await locateBlock(current.blockId, sessionId, host).catch(() => null)) ?? {
       sessionId,
       windowId: parentWindowId,
       blockId: current.blockId,
       layerId: null,
+      ...(host ? { host } : {}),
     };
     if (focus) {
       await focusBlock(located).catch(() => undefined);
@@ -306,7 +324,7 @@ export async function switchWorkerLayout(
   if (
     currentLayer?.kind !== "floating" &&
     totalBlocksInCurrentWin === 1 &&
-    current.windowId !== worker.parentWindowId
+    current.windowId !== (host ? null : worker.parentWindowId)
   ) {
     if (focus) {
       await focusBlock(current).catch(() => undefined);
@@ -325,25 +343,27 @@ export async function switchWorkerLayout(
   // Move live PTY into an adjacent tab by swapping with a short-lived placeholder block.
   const temp = await openAdjacentTab({
     sessionId,
-    afterWindowId: worker.parentWindowId ?? current.windowId,
+    afterWindowId: host ? current.windowId : (worker.parentWindowId ?? current.windowId),
     label,
     cwd: worker.cwd,
     keepOpen: false,
     argv: ["sleep", "5"],
+    host,
   });
   try {
-    await swapBlocks(sessionId, current.blockId, temp.blockId);
+    await swapBlocks(sessionId, current.blockId, temp.blockId, host);
   } finally {
     await closeBlock(temp).catch(() => undefined);
   }
   if (temp.windowId) {
-    await setWindowLabel(sessionId, temp.windowId, label);
+    await setWindowLabel(sessionId, temp.windowId, label, host);
   }
-  const located = (await locateBlock(current.blockId, sessionId).catch(() => null)) ?? {
+  const located = (await locateBlock(current.blockId, sessionId, host).catch(() => null)) ?? {
     sessionId,
     windowId: temp.windowId,
     blockId: current.blockId,
     layerId: null,
+    ...(host ? { host } : {}),
   };
   if (focus) {
     await focusBlock(located).catch(() => undefined);
@@ -354,8 +374,9 @@ export async function switchWorkerLayout(
 export async function toggleWindowDrawer(
   sessionId: string,
   windowId: string,
+  host?: string | null,
 ): Promise<{ action: "opened" | "minimized" | "none"; layerId?: string }> {
-  const view = await sessionView(sessionId);
+  const view = await sessionView(sessionId, host);
   const win = findWindowById(view, windowId);
   const floating = win?.layers.filter((l) => l.kind === "floating" && l.blocks.length > 0) ?? [];
   if (floating.length === 0) {
@@ -364,7 +385,7 @@ export async function toggleWindowDrawer(
 
   const openLayer = floating.find((l) => l.state !== "minimized");
   if (openLayer) {
-    await setLayerState(sessionId, openLayer.layerId, "minimized", false);
+    await setLayerState(sessionId, openLayer.layerId, "minimized", false, host);
     return { action: "minimized", layerId: openLayer.layerId };
   }
 
@@ -372,7 +393,7 @@ export async function toggleWindowDrawer(
   if (!minimizedLayer) {
     return { action: "none" };
   }
-  await setLayerState(sessionId, minimizedLayer.layerId, "normal", true);
+  await setLayerState(sessionId, minimizedLayer.layerId, "normal", true, host);
   return { action: "opened", layerId: minimizedLayer.layerId };
 }
 
@@ -394,6 +415,7 @@ export async function closeWorkerPaneIfUnfocused(worker: WorkerRecord): Promise<
       worker.rex.sessionId,
       worker.rex.blockId,
       workerPaneLabel(worker.name, worker.agent, "done"),
+      worker.rex.host ?? worker.host,
     );
     return { closed: false, reason: "focused" };
   }

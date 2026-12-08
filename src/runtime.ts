@@ -5,6 +5,7 @@ import { realpath, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ADAPTERS, buildAdapterLaunch, findExecutable } from "./adapters.ts";
+import { notifyParentCompletion } from "./hook.ts";
 import {
   closeWorkerPaneIfUnfocused,
   openWorkerPane,
@@ -14,7 +15,9 @@ import {
 import { formatMessages, readAgentInbox } from "./messages.ts";
 import {
   closeBlock,
+  ensureRemoteSession,
   focusBlock,
+  listRexHosts,
   observeProcess,
   programStatus,
   requireLocalRex,
@@ -24,6 +27,7 @@ import {
   terminalWrite,
   type BlockEvent,
   type ProgramStatusRecord,
+  type RexHostInfo,
 } from "./rex.ts";
 import {
   atomicWriteText,
@@ -36,6 +40,7 @@ import {
   readWorker,
   workerPaths,
   writeTurnPointer,
+  writeTurnResultOnce,
   writeWorker,
 } from "./store.ts";
 import {
@@ -71,6 +76,12 @@ export interface DelegateInput {
   continueFrom?: string;
   cwd?: string;
   timeoutSeconds?: number;
+  host?: string;
+  notifyParent?: boolean;
+}
+
+export async function listAvailableHosts(): Promise<RexHostInfo[]> {
+  return listRexHosts();
 }
 
 export interface TurnOutcomeReport {
@@ -90,6 +101,21 @@ function defaultRexAgentsBin(): string {
 
 function currentReaderName(): string {
   return process.env.REX_AGENT_NAME?.trim() || "coordinator";
+}
+
+function detectParentAgent(): {
+  parentAgent: AgentKind | null;
+  parentThreadId: string | null;
+} {
+  const codexThread = process.env.CODEX_THREAD_ID?.trim();
+  if (codexThread) return { parentAgent: "codex", parentThreadId: codexThread };
+  const agyConv = process.env.ANTIGRAVITY_CONVERSATION_ID?.trim();
+  if (agyConv) return { parentAgent: "agy", parentThreadId: agyConv };
+  const claudeSess = process.env.CLAUDE_SESSION_ID?.trim();
+  if (claudeSess) return { parentAgent: "claude", parentThreadId: claudeSess };
+  const piSess = process.env.PI_SESSION_ID?.trim();
+  if (piSess) return { parentAgent: "pi", parentThreadId: piSess };
+  return { parentAgent: null, parentThreadId: null };
 }
 
 function execCommand(command: string, args: string[], cwd?: string): Promise<string> {
@@ -206,7 +232,12 @@ export function formatWorkerReport(
   lines.push(
     `[${worker.name}] (${worker.agent}, ${worker.lifecycle}, ${worker.status}) id=${worker.id.slice(0, 12)}`,
   );
-  lines.push(`cwd: ${worker.cwd}`);
+  if (worker.host) {
+    lines.push(`host: ${worker.host}`);
+  }
+  if (worker.cwd) {
+    lines.push(`cwd: ${worker.cwd}`);
+  }
   if (worker.rex) {
     lines.push(`layout: ${worker.layout} (block=${worker.rex.blockId})`);
   } else {
@@ -243,6 +274,29 @@ export function formatWorkerReport(
     lines.push(formatMessages(inbox));
   }
   return lines.join("\n");
+}
+
+function extractEventStates(payload: unknown): string[] {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return [];
+  const obj = payload as Record<string, unknown>;
+  const states: string[] = [];
+  if (typeof obj.state === "string") states.push(obj.state.toLowerCase());
+  for (const nestedKey of ["record", "status"]) {
+    const nested = obj[nestedKey];
+    if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+      const state = (nested as Record<string, unknown>).state;
+      if (typeof state === "string") states.push(state.toLowerCase());
+    }
+  }
+  if (Array.isArray(obj.records)) {
+    for (const item of obj.records) {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const state = (item as Record<string, unknown>).state;
+        if (typeof state === "string") states.push(state.toLowerCase());
+      }
+    }
+  }
+  return states;
 }
 
 function extractWaitingInfo(records: readonly ProgramStatusRecord[]): WaitingInfo | null {
@@ -286,6 +340,7 @@ async function finalizeTurn(worker: WorkerRecord, result: TurnResult): Promise<W
         taken.rex.sessionId,
         taken.rex.blockId,
         workerPaneLabel(taken.name, taken.agent, "taken_over"),
+        taken.rex.host ?? taken.host,
       );
     }
     return taken;
@@ -361,6 +416,7 @@ async function reconcileWorker(worker: WorkerRecord): Promise<WorkerRecord> {
         updated.rex.sessionId,
         updated.rex.blockId,
         workerPaneLabel(updated.name, updated.agent, "taken_over"),
+        updated.rex.host ?? updated.host,
       );
     }
     return updated;
@@ -394,7 +450,8 @@ async function reconcileWorker(worker: WorkerRecord): Promise<WorkerRecord> {
     obs.location &&
     (obs.location.windowId !== worker.rex.windowId ||
       obs.location.layerId !== worker.rex.layerId ||
-      obs.location.sessionId !== worker.rex.sessionId)
+      obs.location.sessionId !== worker.rex.sessionId ||
+      obs.location.host !== worker.rex.host)
       ? { ...worker, rex: obs.location, updatedAt: now }
       : worker;
 
@@ -404,7 +461,53 @@ async function reconcileWorker(worker: WorkerRecord): Promise<WorkerRecord> {
       return finalizeTurn(current, lateResult);
     }
 
-    const tail = obs.location ? await screenTail(obs.location, 30) : null;
+    const tail = obs.location ? await screenTail(obs.location, current.host ? 40 : 30) : null;
+    if (current.host) {
+      const cleanExit =
+        obs.process.code === 0 || (current.lifecycle === "persistent" && current.status === "idle");
+      if (current.lifecycle === "persistent" && current.status === "idle") {
+        const ended: WorkerRecord = {
+          ...current,
+          rex: null,
+          status: "completed",
+          waiting: null,
+          finishedAt: now,
+          updatedAt: Date.now(),
+        };
+        await writeWorker(ended);
+        return ended;
+      }
+      const remoteResult: TurnResult = {
+        version: 1,
+        workerId: current.id,
+        seq: current.turnSeq,
+        outcome: cleanExit ? "completed" : "failed",
+        assistantText: tail ?? "",
+        reason: cleanExit ? null : `Process exited with code ${obs.process.code ?? "unknown"}`,
+        sessionId: current.sessionId,
+        transcriptPath: null,
+        finishedAt: now,
+      };
+      const written = await writeTurnResultOnce(remoteResult);
+      if (written) {
+        await notifyParentCompletion(current, remoteResult);
+      }
+      const saved = (await readTurnResult(current.id, current.turnSeq)) ?? remoteResult;
+      const finalized = await finalizeTurn({ ...current, rex: obs.location }, saved);
+      if (finalized.lifecycle === "persistent") {
+        const ended: WorkerRecord = {
+          ...finalized,
+          status: cleanExit ? "completed" : "failed",
+          rex: null,
+          finishedAt: now,
+          updatedAt: Date.now(),
+        };
+        await writeWorker(ended);
+        return ended;
+      }
+      return finalized;
+    }
+
     let worktree = current.worktree;
     if (worktree && !worktree.removedAt) {
       worktree = await finishWorktree(worktree);
@@ -513,6 +616,10 @@ function delay(ms: number): Promise<void> {
 
 async function terminateWorkerProcess(worker: WorkerRecord): Promise<void> {
   if (!worker.rex) return;
+  if (worker.host || worker.rex.host) {
+    await closeBlock(worker.rex).catch(() => undefined);
+    return;
+  }
   const obs = await observeProcess(worker.rex);
   if (obs.process.state !== "live" || !obs.process.pid) return;
   const pid = obs.process.pid;
@@ -553,6 +660,10 @@ async function waitForWorkerTurn(
   targetSeq: number,
   timeoutSeconds?: number,
 ): Promise<{ worker: WorkerRecord; result: TurnResult | null }> {
+  const isRemote = Boolean(initialWorker.host || initialWorker.rex?.host);
+  let sawWorking = false;
+  let remoteDone = false;
+
   const isTurnSettled = (w: WorkerRecord, res: TurnResult | null): boolean => {
     if (res) return true;
     if (isTerminalStatus(w.status)) return true;
@@ -571,6 +682,40 @@ async function waitForWorkerTurn(
     if (result && ACTIVE_SLOT_STATUSES.has(reconciled.status)) {
       const finalized = await finalizeTurn(reconciled, result);
       return { done: true, worker: finalized, result };
+    }
+    if (isRemote && !result && ACTIVE_SLOT_STATUSES.has(reconciled.status) && reconciled.rex) {
+      if (!remoteDone) {
+        const records = await programStatus(reconciled.rex);
+        for (const rec of records) {
+          const state = rec.state.toLowerCase();
+          if (state === "working") {
+            sawWorking = true;
+          } else if (sawWorking && (state === "done" || state === "idle")) {
+            remoteDone = true;
+          }
+        }
+      }
+      if (remoteDone) {
+        const tail = await screenTail(reconciled.rex, 40);
+        const synthetic: TurnResult = {
+          version: 1,
+          workerId: reconciled.id,
+          seq: targetSeq,
+          outcome: "completed",
+          assistantText: tail ?? "",
+          reason: null,
+          sessionId: reconciled.sessionId,
+          transcriptPath: null,
+          finishedAt: Date.now(),
+        };
+        const written = await writeTurnResultOnce(synthetic);
+        if (written) {
+          await notifyParentCompletion(reconciled, synthetic);
+        }
+        const saved = (await readTurnResult(reconciled.id, targetSeq)) ?? synthetic;
+        const finalized = await finalizeTurn(reconciled, saved);
+        return { done: true, worker: finalized, result: saved };
+      }
     }
     return {
       done: isTurnSettled(reconciled, result),
@@ -652,8 +797,17 @@ async function waitForWorkerTurn(
     }
 
     if (first.worker.rex) {
-      rexEvents = new RexEvents();
+      rexEvents = new RexEvents(first.worker.host ?? first.worker.rex.host);
       rexEvents.changes.on(first.worker.rex.blockId, (event: BlockEvent) => {
+        if (isRemote && event.name === "program_status_changed") {
+          const states = extractEventStates(event.payload);
+          if (states.includes("working")) {
+            sawWorking = true;
+          }
+          if (sawWorking && (states.includes("done") || states.includes("idle"))) {
+            remoteDone = true;
+          }
+        }
         if (event.name === "child_exited" || event.name === "program_status_changed") {
           triggerCheck();
         }
@@ -709,7 +863,27 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
     );
   }
 
-  const who = await requireLocalRex();
+  const host = input.host?.trim() || null;
+  if (host && input.worktree) {
+    throw new Error("worktree: true is only supported on the local host");
+  }
+
+  let targetSessionId: string;
+  let parentSessionId: string | null;
+  let parentWindowId: string | null;
+  let parentBlockId: string | null;
+  if (host) {
+    targetSessionId = await ensureRemoteSession(host);
+    parentSessionId = process.env.REX_SESSION?.trim() || null;
+    parentWindowId = null;
+    parentBlockId = null;
+  } else {
+    const who = await requireLocalRex();
+    targetSessionId = who.sessionId;
+    parentSessionId = who.sessionId;
+    parentWindowId = who.windowId;
+    parentBlockId = who.blockId;
+  }
 
   const existing = await listWorkers();
   const reconciled: WorkerRecord[] = [];
@@ -735,7 +909,7 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
     if (!prevWorker) {
       throw new Error(`Cannot continue from unknown worker: ${input.continueFrom}`);
     }
-    if (prevWorker.worktree && !prevWorker.worktree.removedAt && !input.worktree) {
+    if (!host && prevWorker.worktree && !prevWorker.worktree.removedAt && !input.worktree) {
       const wtStat = await stat(prevWorker.worktree.path).catch(() => null);
       if (wtStat?.isDirectory()) {
         continuedWorktree = {
@@ -751,14 +925,20 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
   const requestedLayout: LayoutMode = input.layout ?? config.defaultLayout;
   const startMinimized = input.visible !== undefined ? !input.visible : config.startMinimized;
   const keepOpen = input.keepOpen ?? config.keepOpen;
-  const rawCwd = resolve(input.cwd ?? continuedWorktree?.path ?? process.cwd());
-  const requestedCwd = await realpath(rawCwd).catch(() => rawCwd);
-  const repoRoot = await findRepoRoot(requestedCwd);
-  const useWorktree = Boolean(input.worktree);
+  const useWorktree = !host && Boolean(input.worktree);
+  let requestedCwd = "";
+  let repoRoot: string | null = null;
+  if (host) {
+    requestedCwd = input.cwd?.trim() ?? "";
+  } else {
+    const rawCwd = resolve(input.cwd ?? continuedWorktree?.path ?? process.cwd());
+    requestedCwd = await realpath(rawCwd).catch(() => rawCwd);
+    repoRoot = await findRepoRoot(requestedCwd);
+  }
 
-  if (access === "write" && !useWorktree && repoRoot) {
+  if (!host && access === "write" && !useWorktree && repoRoot) {
     const conflict = activeWorkers.find(
-      (w) => w.access === "write" && !w.worktree && w.repoRoot === repoRoot,
+      (w) => !w.host && w.access === "write" && !w.worktree && w.repoRoot === repoRoot,
     );
     if (conflict) {
       throw new Error(
@@ -791,6 +971,9 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
 
   const parentWorkerId =
     process.env.REX_AGENT_RUN_ID?.trim() || process.env.REX_AGENT_WORKER_ID?.trim() || null;
+  const parentName = currentReaderName();
+  const { parentAgent, parentThreadId } = detectParentAgent();
+  const notifyParent = input.notifyParent ?? config.autoNotifyParent;
 
   const initialRecord: WorkerRecord = {
     version: 1,
@@ -806,10 +989,15 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
     effort: input.effort ?? null,
     cwd: effectiveCwd,
     repoRoot,
-    parentSessionId: who.sessionId,
-    parentWindowId: who.windowId,
-    parentBlockId: who.blockId,
+    parentSessionId,
+    parentWindowId,
+    parentBlockId,
     parentWorkerId,
+    parentName,
+    parentAgent,
+    parentThreadId,
+    notifyParent,
+    ...(host ? { host } : {}),
     depth,
     rex: null,
     ...(worktreeInfo ? { worktree: worktreeInfo } : {}),
@@ -844,18 +1032,22 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
       effort: input.effort ?? null,
       continueSessionId: prevWorker?.sessionId ?? null,
       rexAgentsBin: defaultRexAgentsBin(),
+      remote: Boolean(host),
     });
-    const argv = wrapCommandWithEnv(spec.argv, extraWorkerEnv(id, name, depth), spec.env);
+    const argv = host
+      ? spec.argv
+      : wrapCommandWithEnv(spec.argv, extraWorkerEnv(id, name, depth), spec.env);
     const { location, actualLayout } = await openWorkerPane({
-      sessionId: who.sessionId,
-      parentWindowId: who.windowId,
-      parentBlockId: who.blockId,
+      sessionId: targetSessionId,
+      parentWindowId,
+      parentBlockId,
       layout: requestedLayout,
       startMinimized,
       keepOpen,
       label: workerPaneLabel(name, input.agent, "working"),
       cwd: effectiveCwd,
       argv,
+      host,
     });
     launched = {
       ...initialRecord,
@@ -942,10 +1134,12 @@ export async function sendToWorker(
     updatedAt: now,
   };
 
+  const host = worker.host?.trim() || worker.rex?.host?.trim() || null;
+
   if (obs.location && obs.process.state === "live") {
     await writeWorker(updated);
     const adapter = ADAPTERS[worker.agent];
-    if (adapter.supportsNativeQueue && adapter.buildQueueArgv && worker.sessionId) {
+    if (!host && adapter.supportsNativeQueue && adapter.buildQueueArgv && worker.sessionId) {
       const binName = process.env[adapter.envBinKey]?.trim() || adapter.defaultBin;
       const binPath = await findExecutable(binName);
       const queueArgv = adapter.buildQueueArgv(worker.sessionId, body, binPath);
@@ -956,7 +1150,9 @@ export async function sendToWorker(
       await terminalWrite(obs.location, `\x1b[200~${body}\x1b[201~\r`);
     }
   } else {
-    const sessionId = worker.parentSessionId ?? (await requireLocalRex()).sessionId;
+    const sessionId = host
+      ? (worker.rex?.sessionId ?? (await ensureRemoteSession(host)))
+      : (worker.parentSessionId ?? (await requireLocalRex()).sessionId);
     const spec = await buildAdapterLaunch({
       workerId: worker.id,
       name: worker.name,
@@ -972,22 +1168,26 @@ export async function sendToWorker(
       effort: worker.effort,
       continueSessionId: worker.sessionId,
       rexAgentsBin: defaultRexAgentsBin(),
+      remote: Boolean(host),
     });
-    const argv = wrapCommandWithEnv(
-      spec.argv,
-      extraWorkerEnv(worker.id, worker.name, worker.depth),
-      spec.env,
-    );
+    const argv = host
+      ? spec.argv
+      : wrapCommandWithEnv(
+          spec.argv,
+          extraWorkerEnv(worker.id, worker.name, worker.depth),
+          spec.env,
+        );
     const { location, actualLayout } = await openWorkerPane({
       sessionId,
-      parentWindowId: worker.parentWindowId,
-      parentBlockId: worker.parentBlockId,
+      parentWindowId: host ? null : worker.parentWindowId,
+      parentBlockId: host ? null : worker.parentBlockId,
       layout: worker.layout,
       startMinimized: worker.startMinimized,
       keepOpen: worker.keepOpen,
       label: workerPaneLabel(worker.name, worker.agent, "working"),
       cwd: worker.cwd,
       argv,
+      host,
     });
     updated = {
       ...updated,
@@ -1083,7 +1283,7 @@ export async function cancelWorker(query: string): Promise<WorkerRecord> {
   }
 
   await terminateWorkerProcess(worker);
-  if (worker.rex) {
+  if (worker.rex && !worker.host && !worker.rex.host) {
     await closeBlock(worker.rex).catch(() => undefined);
   }
   let worktree = worker.worktree;
@@ -1112,7 +1312,7 @@ export async function closeWorker(query: string): Promise<WorkerRecord> {
   }
 
   await terminateWorkerProcess(worker);
-  if (worker.rex) {
+  if (worker.rex && !worker.host && !worker.rex.host) {
     await closeBlock(worker.rex).catch(() => undefined);
   }
   let worktree = worker.worktree;
@@ -1154,6 +1354,7 @@ export async function takeoverWorker(
       updated.rex.sessionId,
       updated.rex.blockId,
       workerPaneLabel(updated.name, updated.agent, "taken_over"),
+      updated.rex.host ?? updated.host,
     );
     await focusBlock(updated.rex).catch(() => undefined);
   }

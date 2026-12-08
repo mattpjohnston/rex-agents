@@ -18,13 +18,14 @@ import {
   delegateWorker,
   findWorker,
   inspectWorker,
+  listAvailableHosts,
   listSessionWorkers,
   sanitizeName,
   sendToWorker,
   takeoverWorker,
   waitForWorkers,
 } from "../src/runtime.ts";
-import { readWorker } from "../src/store.ts";
+import { listMessages, readWorker } from "../src/store.ts";
 
 function git(cwd: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -72,9 +73,15 @@ interface FakeRexState {
       capture: string;
       writes: string[];
       stdinFile: string | null;
+      remote?: boolean;
     }
   >;
-  calls: Array<{ method: string; payload: unknown }>;
+  calls: Array<{ method: string; payload: unknown; host?: string | null }>;
+  hosts?: Array<{ id: string; label: string; endpoints: string[] }>;
+  remoteSessions?: Record<string, Array<{ session_id: string; label: string }>>;
+  remoteMode?: "osc-done" | "exit" | "hang";
+  remoteCapture?: string;
+  whoamiFail?: boolean;
 }
 
 const FAKE_REX_SCRIPT = `#!/usr/bin/env node
@@ -84,7 +91,14 @@ import { join } from "node:path";
 
 const stateFile = process.env.FAKE_REX_STATE;
 const tmpDir = process.env.FAKE_REX_TMP;
-const args = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+let host = null;
+let args = rawArgs;
+if (rawArgs[0] === "-S" && rawArgs.length >= 2) {
+  host = rawArgs[1];
+  args = rawArgs.slice(2);
+}
+appendFileSync(join(tmpDir, "invocations.jsonl"), JSON.stringify({ host, args }) + "\\n");
 
 function load() {
   return JSON.parse(readFileSync(stateFile, "utf8"));
@@ -111,6 +125,18 @@ function findBlock(s, blockId) {
   return null;
 }
 function spawnBlockCommand(s, blockId, node) {
+  if (host) {
+    const mode = s.remoteMode || "osc-done";
+    s.blocks[blockId] = {
+      pid: mode === "exit" ? null : 999999,
+      exitCode: mode === "exit" ? 0 : null,
+      capture: s.remoteCapture || "remote screen output",
+      writes: [],
+      stdinFile: null,
+      remote: true,
+    };
+    return;
+  }
   const opts = node?.block?.options ?? {};
   const cmd = opts.command ?? [];
   const cwd = opts.cwd ?? process.cwd();
@@ -157,8 +183,18 @@ function spawnBlockCommand(s, blockId, node) {
   };
 }
 
+if (args[0] === "hosts") {
+  const s = load();
+  console.log(JSON.stringify({ hosts: s.hosts ?? [] }));
+  process.exit(0);
+}
+
 if (args[0] === "whoami") {
   const s = load();
+  if (s.whoamiFail) {
+    console.error("Not inside Rex");
+    process.exit(1);
+  }
   console.log(JSON.stringify({
     endpoint: "unix:///tmp/fake-rex.sock",
     session_id: s.sessionId,
@@ -170,13 +206,69 @@ if (args[0] === "whoami") {
 
 if (args[0] === "ls") {
   const s = load();
-  console.log(JSON.stringify({ sessions: [{ session_id: s.sessionId }] }));
+  if (host) {
+    const remoteList = (s.remoteSessions && s.remoteSessions[host]) || [];
+    console.log(JSON.stringify({ sessions: remoteList }));
+  } else {
+    console.log(JSON.stringify({ sessions: [{ session_id: s.sessionId }] }));
+  }
+  process.exit(0);
+}
+
+if (args[0] === "new") {
+  const label = args[1] || "session";
+  const s = load();
+  const sessionId = (host ? "sess-" + host.toLowerCase() + "-" : "sess-") + (++s.nextId);
+  if (host) {
+    if (!s.remoteSessions) s.remoteSessions = {};
+    if (!s.remoteSessions[host]) s.remoteSessions[host] = [];
+    s.remoteSessions[host].push({ session_id: sessionId, label });
+  }
+  save(s);
+  console.log(JSON.stringify({ session_id: sessionId }));
   process.exit(0);
 }
 
 if (args[0] === "events") {
+  if (host) {
+    const s = load();
+    if ((s.remoteMode || "osc-done") === "osc-done") {
+      const remoteBlockIds = Object.entries(s.blocks)
+        .filter(([, info]) => info.remote)
+        .map(([id]) => id);
+      const blockId = remoteBlockIds[remoteBlockIds.length - 1];
+      const remoteSess = (s.remoteSessions && s.remoteSessions[host] && s.remoteSessions[host][0]?.session_id) || "sess-remote";
+      if (blockId) {
+        setTimeout(() => {
+          process.stdout.write(JSON.stringify({
+            type: "session_event",
+            payload: {
+              session_id: remoteSess,
+              event: {
+                type: "block_event",
+                payload: { block_id: blockId, name: "program_status_changed", payload: { state: "working" } },
+              },
+            },
+          }) + "\\n");
+        }, 25);
+        setTimeout(() => {
+          process.stdout.write(JSON.stringify({
+            type: "session_event",
+            payload: {
+              session_id: remoteSess,
+              event: {
+                type: "block_event",
+                payload: { block_id: blockId, name: "program_status_changed", payload: { state: "done" } },
+              },
+            },
+          }) + "\\n");
+        }, 60);
+      }
+    }
+  }
   // Keep alive quietly until killed.
   setInterval(() => {}, 60_000);
+  await new Promise(() => {});
 }
 
 if (args[0] === "capture") {
@@ -199,7 +291,7 @@ if (args[0] === "block" && args[1] === "close") {
   const blockId = args[args.length - 1];
   const s = load();
   const info = s.blocks[blockId];
-  if (info?.pid && isAlive(info.pid)) {
+  if (!info?.remote && info?.pid && isAlive(info.pid)) {
     try { process.kill(-info.pid, "SIGTERM"); } catch {
       try { process.kill(info.pid, "SIGTERM"); } catch {}
     }
@@ -262,6 +354,14 @@ if (args[0] === "block" && args[1] === "call") {
     console.log(JSON.stringify({ last_exit: { exit_code: 0 } }));
     process.exit(0);
   }
+  if (info.remote) {
+    if (info.exitCode !== null) {
+      console.log(JSON.stringify({ last_exit: { exit_code: info.exitCode } }));
+    } else {
+      console.log(JSON.stringify({ child: { pid: info.pid } }));
+    }
+    process.exit(0);
+  }
   const exitFile = join(tmpDir, "exit-" + blockId + ".json");
   if (existsSync(exitFile)) {
     const ex = JSON.parse(readFileSync(exitFile, "utf8"));
@@ -280,12 +380,12 @@ if (args[0] === "api" && args[1] === "call") {
   const method = args[2];
   const payload = JSON.parse(args[3] ?? "{}");
   const s = load();
-  s.calls.push({ method, payload });
+  s.calls.push({ method, payload, host });
 
   if (method === "session.view") {
     save(s);
     console.log(JSON.stringify({
-      session_id: s.sessionId,
+      session_id: payload.session_id || s.sessionId,
       active_window_id: s.activeWindowId,
       windows: s.windows,
     }));
@@ -643,6 +743,11 @@ describe("layout and runtime", () => {
       "REX_AGENTS_PI",
       "REX_AGENT_DEPTH",
       "REX_AGENT_NAME",
+      "REX_SESSION",
+      "CODEX_THREAD_ID",
+      "ANTIGRAVITY_CONVERSATION_ID",
+      "CLAUDE_SESSION_ID",
+      "PI_SESSION_ID",
       "FAKE_REX_STATE",
       "FAKE_REX_TMP",
       "FAKE_AGENT_MODE",
@@ -661,6 +766,11 @@ describe("layout and runtime", () => {
     process.env.FAKE_REX_TMP = rexTmp;
     delete process.env.REX_AGENT_DEPTH;
     delete process.env.REX_AGENT_NAME;
+    delete process.env.REX_SESSION;
+    delete process.env.CODEX_THREAD_ID;
+    delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+    delete process.env.CLAUDE_SESSION_ID;
+    delete process.env.PI_SESSION_ID;
     delete process.env.FAKE_AGENT_MODE;
     delete process.env.FAKE_AGENT_QUEUE_LOG;
   });
@@ -670,7 +780,7 @@ describe("layout and runtime", () => {
     try {
       const s = await readRexState();
       for (const [id, info] of Object.entries(s.blocks)) {
-        if (id !== "blk-parent" && info.pid) {
+        if (id !== "blk-parent" && !info.remote && info.pid) {
           try {
             process.kill(-info.pid, "SIGKILL");
           } catch {
@@ -1044,5 +1154,128 @@ describe("layout and runtime", () => {
     }
     expect(sanitizeName("  My Worker!! ", "fallback")).toBe("my-worker");
     expect((await readWorker(bg2.worker.id)).status).toBe("cancelled");
+  });
+
+  it("lists remote Rex hosts, offloads work over -S <host> without local REX_SESSION, and records parent metadata", async () => {
+    const s = await readRexState();
+    s.hosts = [
+      { id: "host-fedora", label: "Fedora", endpoints: ["ssh://fedora:22"] },
+      { id: "host-gpu", label: "GPU", endpoints: ["tls://gpu:9443"] },
+    ];
+    s.whoamiFail = true;
+    s.remoteMode = "osc-done";
+    s.remoteCapture = "Fedora build passed\nAll 42 tests green";
+    await writeRexState(s);
+
+    const hosts = await listAvailableHosts();
+    expect(hosts).toEqual([
+      { id: "host-fedora", label: "Fedora", endpoints: ["ssh://fedora:22"] },
+      { id: "host-gpu", label: "GPU", endpoints: ["tls://gpu:9443"] },
+    ]);
+
+    await expect(
+      delegateWorker({
+        agent: "claude",
+        task: "should reject worktree",
+        host: "Fedora",
+        worktree: true,
+      }),
+    ).rejects.toThrow("worktree: true is only supported on the local host");
+
+    process.env.REX_AGENT_NAME = "chief";
+    process.env.CODEX_THREAD_ID = "thread-chief-123";
+
+    const report = await delegateWorker({
+      agent: "claude",
+      name: "fedora-build",
+      task: "run remote test suite",
+      host: "Fedora",
+      cwd: "/home/matt/app",
+      notifyParent: false,
+    });
+
+    expect(report.worker.host).toBe("Fedora");
+    expect(report.worker.layout).toBe("tab");
+    expect(report.worker.cwd).toBe("/home/matt/app");
+    expect(report.worker.parentName).toBe("chief");
+    expect(report.worker.parentAgent).toBe("codex");
+    expect(report.worker.parentThreadId).toBe("thread-chief-123");
+    expect(report.worker.notifyParent).toBe(false);
+    expect(report.worker.status).toBe("completed");
+    expect(report.result?.outcome).toBe("completed");
+    expect(report.result?.assistantText).toContain("All 42 tests green");
+
+    const invocationsRaw = await readFile(join(rootDir, "rex-tmp", "invocations.jsonl"), "utf8");
+    const invocations = invocationsRaw
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { host: string | null; args: string[] });
+
+    expect(
+      invocations.some((i) => i.host === "Fedora" && i.args[0] === "ls" && i.args[1] === "--json"),
+    ).toBe(true);
+    expect(
+      invocations.some(
+        (i) => i.host === "Fedora" && i.args[0] === "new" && i.args[1] === "rex-agents",
+      ),
+    ).toBe(true);
+    expect(invocations.some((i) => i.host === "Fedora" && i.args[0] === "events")).toBe(true);
+    expect(invocations.some((i) => i.host === "Fedora" && i.args[0] === "capture")).toBe(true);
+    expect(
+      invocations.some(
+        (i) => i.host === "Fedora" && i.args[0] === "block" && i.args[1] === "close",
+      ),
+    ).toBe(true);
+
+    const afterState = await readRexState();
+    const newWinCall = afterState.calls.find(
+      (c) => c.method === "session.new_window" && c.host === "Fedora",
+    );
+    expect(newWinCall).toBeDefined();
+    const layoutPayload = (
+      newWinCall?.payload as {
+        layout?: {
+          block?: { options?: { command?: string[]; cwd?: string; path_prepend?: string[] } };
+        };
+      }
+    )?.layout?.block?.options;
+    expect(layoutPayload?.command?.slice(0, 2)).toEqual(["/bin/sh", "-lc"]);
+    expect(layoutPayload?.command?.[2]).toContain("cd -- '/home/matt/app' && exec 'claude'");
+    expect(layoutPayload?.command?.[2]).not.toContain("REX_AGENTS_STATE_DIR");
+    expect(layoutPayload?.cwd).toBeUndefined();
+    expect(layoutPayload?.path_prepend).toBeUndefined();
+
+    const inboxMessages = await listMessages();
+    expect(inboxMessages.some((m) => m.from === "fedora-build" && m.to === "chief")).toBe(true);
+
+    const s2 = await readRexState();
+    s2.remoteMode = "exit";
+    s2.remoteCapture = "remote exit output";
+    await writeRexState(s2);
+
+    const exitReport = await delegateWorker({
+      agent: "codex",
+      name: "fedora-exit",
+      task: "quick check",
+      host: "Fedora",
+      notifyParent: false,
+    });
+    expect(exitReport.worker.status).toBe("completed");
+    expect(exitReport.result?.assistantText).toContain("remote exit output");
+
+    const s3 = await readRexState();
+    s3.remoteMode = "hang";
+    await writeRexState(s3);
+    const hanging = await delegateWorker({
+      agent: "pi",
+      name: "fedora-hang",
+      task: "long task",
+      host: "Fedora",
+      background: true,
+    });
+    expect(hanging.worker.status).toBe("working");
+    const cancelled = await cancelWorker("fedora-hang");
+    expect(cancelled.status).toBe("cancelled");
+    expect(cancelled.rex).toBeNull();
   });
 });

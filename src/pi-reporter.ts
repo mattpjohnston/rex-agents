@@ -1,3 +1,4 @@
+import { notifyParentCompletion } from "./hook.ts";
 import { isTakenOver, readTurnPointer, readWorkerOrNull, writeTurnResultOnce } from "./store.ts";
 import type { TurnOutcome, TurnResult } from "./types.ts";
 
@@ -139,7 +140,13 @@ export default function piReporter(pi: PiExtensionAPI): void {
       transcriptPath,
       finishedAt: Date.now(),
     };
-    await writeTurnResultOnce(result);
+    const written = await writeTurnResultOnce(result);
+    if (written) {
+      const worker = await readWorkerOrNull(workerId);
+      if (worker) {
+        await notifyParentCompletion(worker, result);
+      }
+    }
 
     if (process.env.REX_AGENT_LIFECYCLE !== "persistent") {
       ctx.shutdown();
@@ -164,6 +171,12 @@ export default function piReporter(pi: PiExtensionAPI): void {
       transcriptPath,
       finishedAt: Date.now(),
     };
-    await writeTurnResultOnce(result);
+    const written = await writeTurnResultOnce(result);
+    if (written) {
+      const worker = await readWorkerOrNull(workerId);
+      if (worker) {
+        await notifyParentCompletion(worker, result);
+      }
+    }
   });
 }
