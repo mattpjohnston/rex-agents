@@ -1,0 +1,1048 @@
+import { execFile } from "node:child_process";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  closeWorkerPaneIfUnfocused,
+  openWorkerPane,
+  switchWorkerLayout,
+  toggleWindowDrawer,
+  workerPaneLabel,
+} from "../src/layout.ts";
+import { sendAgentMessage } from "../src/messages.ts";
+import {
+  cancelWorker,
+  changeWorkerLayout,
+  closeWorker,
+  delegateWorker,
+  findWorker,
+  inspectWorker,
+  listSessionWorkers,
+  sanitizeName,
+  sendToWorker,
+  takeoverWorker,
+  waitForWorkers,
+} from "../src/runtime.ts";
+import { readWorker } from "../src/store.ts";
+
+function git(cwd: string, args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile("git", ["-C", cwd, ...args], { encoding: "utf8" }, (error, stdout, stderr) => {
+      if (error) reject(new Error(stderr || error.message));
+      else resolve(stdout.trim());
+    });
+  });
+}
+
+async function initGitRepo(dir: string): Promise<void> {
+  await mkdir(dir, { recursive: true });
+  await git(dir, ["init", "-q", "-b", "main"]);
+  await git(dir, ["config", "user.name", "Test User"]);
+  await git(dir, ["config", "user.email", "test@example.com"]);
+  await writeFile(join(dir, "README.md"), "repo\n", "utf8");
+  await git(dir, ["add", "README.md"]);
+  await git(dir, ["commit", "-q", "-m", "init"]);
+}
+
+interface FakeRexState {
+  sessionId: string;
+  activeWindowId: string;
+  parentWindowId: string;
+  parentBlockId: string;
+  terminalCols: number;
+  terminalRows: number;
+  nextId: number;
+  windows: Array<{
+    window_id: string;
+    label: string;
+    focused_block_id: string | null;
+    layers: Array<{
+      layer_id: string;
+      kind: string;
+      state: string;
+      blocks: Array<{ block_id: string; label: string }>;
+    }>;
+  }>;
+  blocks: Record<
+    string,
+    {
+      pid: number | null;
+      exitCode: number | null;
+      capture: string;
+      writes: string[];
+      stdinFile: string | null;
+    }
+  >;
+  calls: Array<{ method: string; payload: unknown }>;
+}
+
+const FAKE_REX_SCRIPT = `#!/usr/bin/env node
+import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const stateFile = process.env.FAKE_REX_STATE;
+const tmpDir = process.env.FAKE_REX_TMP;
+const args = process.argv.slice(2);
+
+function load() {
+  return JSON.parse(readFileSync(stateFile, "utf8"));
+}
+function save(s) {
+  writeFileSync(stateFile, JSON.stringify(s, null, 2));
+}
+function isAlive(pid) {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function findBlock(s, blockId) {
+  for (const w of s.windows) {
+    for (const l of w.layers) {
+      const idx = l.blocks.findIndex((b) => b.block_id === blockId);
+      if (idx >= 0) return { win: w, layer: l, idx, block: l.blocks[idx] };
+    }
+  }
+  return null;
+}
+function spawnBlockCommand(s, blockId, node) {
+  const opts = node?.block?.options ?? {};
+  const cmd = opts.command ?? [];
+  const cwd = opts.cwd ?? process.cwd();
+  const stdinFile = join(tmpDir, "stdin-" + blockId + ".log");
+  const outFile = join(tmpDir, "out-" + blockId + ".log");
+  const exitFile = join(tmpDir, "exit-" + blockId + ".json");
+  writeFileSync(stdinFile, "");
+  writeFileSync(outFile, "");
+  let pid = null;
+  if (cmd.length > 0 && cmd[0] !== "sleep") {
+    const child = spawn(cmd[0], cmd.slice(1), {
+      cwd,
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        FAKE_REX_BLOCK_ID: blockId,
+        FAKE_REX_STDIN_FILE: stdinFile,
+        FAKE_REX_OUT_FILE: outFile,
+        FAKE_REX_EXIT_FILE: exitFile,
+      },
+    });
+    pid = child.pid ?? null;
+    child.unref();
+    // Run a tiny watcher? No, detached child writes its own exitFile or exits on its own.
+    // Close stdio pipes so fake rex exits immediately without waiting for child.
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+  } else if (cmd[0] === "sleep") {
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], {
+      cwd,
+      detached: true,
+      stdio: "ignore",
+    });
+    pid = child.pid ?? null;
+    child.unref();
+  }
+  s.blocks[blockId] = {
+    pid,
+    exitCode: null,
+    capture: "",
+    writes: [],
+    stdinFile,
+  };
+}
+
+if (args[0] === "whoami") {
+  const s = load();
+  console.log(JSON.stringify({
+    endpoint: "unix:///tmp/fake-rex.sock",
+    session_id: s.sessionId,
+    window_id: s.parentWindowId,
+    block_id: s.parentBlockId,
+  }));
+  process.exit(0);
+}
+
+if (args[0] === "ls") {
+  const s = load();
+  console.log(JSON.stringify({ sessions: [{ session_id: s.sessionId }] }));
+  process.exit(0);
+}
+
+if (args[0] === "events") {
+  // Keep alive quietly until killed.
+  setInterval(() => {}, 60_000);
+}
+
+if (args[0] === "capture") {
+  const bIdx = args.indexOf("-b");
+  const blockId = bIdx >= 0 ? args[bIdx + 1] : "";
+  const s = load();
+  const outFile = join(tmpDir, "out-" + blockId + ".log");
+  const fromFile = existsSync(outFile) ? readFileSync(outFile, "utf8") : "";
+  const text = fromFile || s.blocks[blockId]?.capture || "";
+  process.stdout.write(text);
+  process.exit(0);
+}
+
+if (args[0] === "do") {
+  console.log(JSON.stringify({ ok: true }));
+  process.exit(0);
+}
+
+if (args[0] === "block" && args[1] === "close") {
+  const blockId = args[args.length - 1];
+  const s = load();
+  const info = s.blocks[blockId];
+  if (info?.pid && isAlive(info.pid)) {
+    try { process.kill(-info.pid, "SIGTERM"); } catch {
+      try { process.kill(info.pid, "SIGTERM"); } catch {}
+    }
+  }
+  const found = findBlock(s, blockId);
+  if (found) {
+    found.layer.blocks.splice(found.idx, 1);
+    if (found.layer.blocks.length === 0) {
+      const lIdx = found.win.layers.indexOf(found.layer);
+      if (lIdx >= 0 && found.layer.kind === "floating") found.win.layers.splice(lIdx, 1);
+    }
+    const total = found.win.layers.reduce((n, l) => n + l.blocks.length, 0);
+    if (total === 0) {
+      const wIdx = s.windows.indexOf(found.win);
+      if (wIdx >= 0) s.windows.splice(wIdx, 1);
+    }
+    delete s.blocks[blockId];
+    save(s);
+    process.exit(0);
+  }
+  process.exit(3);
+}
+
+if (args[0] === "block" && args[1] === "call") {
+  const bIdx = args.indexOf("-b");
+  const blockId = bIdx >= 0 ? args[bIdx + 1] : "";
+  const s = load();
+  const positional = [];
+  for (let i = 2; i < args.length; i += 1) {
+    if (args[i] === "-s" || args[i] === "-b" || args[i] === "-w") {
+      i += 1;
+      continue;
+    }
+    positional.push(args[i]);
+  }
+  const blockMethod = positional[0] ?? "process";
+  const blockArg = positional[1] ? JSON.parse(positional[1]) : {};
+
+  if (blockMethod === "size") {
+    console.log(JSON.stringify({ columns: s.terminalCols, rows: s.terminalRows }));
+    process.exit(0);
+  }
+  if (blockMethod === "write") {
+    const info = s.blocks[blockId];
+    if (info) {
+      info.writes.push(blockArg.data);
+      if (info.stdinFile) appendFileSync(info.stdinFile, blockArg.data + "\\n");
+    }
+    save(s);
+    console.log(JSON.stringify({ ok: true }));
+    process.exit(0);
+  }
+  if (blockMethod === "program_status") {
+    console.log(JSON.stringify({ records: [] }));
+    process.exit(0);
+  }
+
+  const info = s.blocks[blockId];
+  if (!info) {
+    console.log(JSON.stringify({ last_exit: { exit_code: 0 } }));
+    process.exit(0);
+  }
+  const exitFile = join(tmpDir, "exit-" + blockId + ".json");
+  if (existsSync(exitFile)) {
+    const ex = JSON.parse(readFileSync(exitFile, "utf8"));
+    console.log(JSON.stringify({ last_exit: { exit_code: ex.code } }));
+    process.exit(0);
+  }
+  if (info.pid && isAlive(info.pid)) {
+    console.log(JSON.stringify({ child: { pid: info.pid } }));
+    process.exit(0);
+  }
+  console.log(JSON.stringify({ last_exit: { exit_code: info.exitCode ?? 0 } }));
+  process.exit(0);
+}
+
+if (args[0] === "api" && args[1] === "call") {
+  const method = args[2];
+  const payload = JSON.parse(args[3] ?? "{}");
+  const s = load();
+  s.calls.push({ method, payload });
+
+  if (method === "session.view") {
+    save(s);
+    console.log(JSON.stringify({
+      session_id: s.sessionId,
+      active_window_id: s.activeWindowId,
+      windows: s.windows,
+    }));
+    process.exit(0);
+  }
+
+  if (method === "session.new_layer") {
+    const win = s.windows.find((w) => w.window_id === payload.window_id);
+    const layerId = "layer-" + (++s.nextId);
+    const blockId = "blk-" + (++s.nextId);
+    win.layers.push({
+      layer_id: layerId,
+      kind: "floating",
+      state: "normal",
+      blocks: [{ block_id: blockId, label: payload.layout?.block?.label ?? "" }],
+    });
+    spawnBlockCommand(s, blockId, payload.layout);
+    save(s);
+    console.log(JSON.stringify({ layer_id: layerId, block_ids: [blockId] }));
+    process.exit(0);
+  }
+
+  if (method === "session.set_layer_state") {
+    for (const w of s.windows) {
+      const l = w.layers.find((x) => x.layer_id === payload.layer_id);
+      if (l) {
+        l.state = payload.state;
+        if (payload.focus && l.blocks[0]) {
+          s.activeWindowId = w.window_id;
+          w.focused_block_id = l.blocks[0].block_id;
+        }
+      }
+    }
+    save(s);
+    console.log(JSON.stringify({ ok: true }));
+    process.exit(0);
+  }
+
+  if (method === "session.new_split") {
+    const anchor = findBlock(s, payload.anchor_id);
+    const blockId = "blk-" + (++s.nextId);
+    anchor.layer.blocks.push({ block_id: blockId, label: payload.layout?.block?.label ?? "" });
+    spawnBlockCommand(s, blockId, payload.layout);
+    save(s);
+    console.log(JSON.stringify({ block_ids: [blockId] }));
+    process.exit(0);
+  }
+
+  if (method === "session.new_window") {
+    const windowId = "win-" + (++s.nextId);
+    const layerId = "layer-" + (++s.nextId);
+    const blockId = "blk-" + (++s.nextId);
+    s.windows.push({
+      window_id: windowId,
+      label: payload.window_label ?? "",
+      focused_block_id: null,
+      layers: [{
+        layer_id: layerId,
+        kind: "tiled",
+        state: "normal",
+        blocks: [{ block_id: blockId, label: payload.layout?.block?.label ?? "" }],
+      }],
+    });
+    spawnBlockCommand(s, blockId, payload.layout);
+    save(s);
+    console.log(JSON.stringify({ window_id: windowId, block_ids: [blockId] }));
+    process.exit(0);
+  }
+
+  if (method === "session.move_window") {
+    const idx = s.windows.findIndex((w) => w.window_id === payload.window_id);
+    const beforeIdx = s.windows.findIndex((w) => w.window_id === payload.before_window_id);
+    if (idx >= 0 && beforeIdx >= 0 && idx !== beforeIdx) {
+      const [win] = s.windows.splice(idx, 1);
+      const insertAt = s.windows.findIndex((w) => w.window_id === payload.before_window_id);
+      s.windows.splice(insertAt, 0, win);
+    }
+    save(s);
+    console.log(JSON.stringify({ ok: true }));
+    process.exit(0);
+  }
+
+  if (method === "session.move_block") {
+    const src = findBlock(s, payload.block_id);
+    const dst = findBlock(s, payload.anchor_block_id);
+    if (src && dst) {
+      const [blk] = src.layer.blocks.splice(src.idx, 1);
+      if (src.layer.blocks.length === 0 && src.layer.kind === "floating") {
+        const lIdx = src.win.layers.indexOf(src.layer);
+        if (lIdx >= 0) src.win.layers.splice(lIdx, 1);
+      }
+      dst.layer.blocks.push(blk);
+    }
+    save(s);
+    console.log(JSON.stringify({ ok: true }));
+    process.exit(0);
+  }
+
+  if (method === "session.float_block") {
+    const src = findBlock(s, payload.block_id);
+    const layerId = "layer-" + (++s.nextId);
+    if (src) {
+      const [blk] = src.layer.blocks.splice(src.idx, 1);
+      src.win.layers.push({
+        layer_id: layerId,
+        kind: "floating",
+        state: "normal",
+        blocks: [blk],
+      });
+    }
+    save(s);
+    console.log(JSON.stringify({ layer_id: layerId }));
+    process.exit(0);
+  }
+
+  if (method === "session.swap_blocks") {
+    if (!payload.block_id || !payload.other_block_id) {
+      console.error("missing properties: block_id / other_block_id");
+      process.exit(1);
+    }
+    const a = findBlock(s, payload.block_id);
+    const b = findBlock(s, payload.other_block_id);
+    if (a && b) {
+      const tmp = a.layer.blocks[a.idx];
+      a.layer.blocks[a.idx] = b.layer.blocks[b.idx];
+      b.layer.blocks[b.idx] = tmp;
+    }
+    save(s);
+    console.log(JSON.stringify({ ok: true }));
+    process.exit(0);
+  }
+
+  if (method === "session.set_block_label") {
+    const found = findBlock(s, payload.block_id);
+    if (found) found.block.label = payload.label;
+    save(s);
+    console.log(JSON.stringify({ ok: true }));
+    process.exit(0);
+  }
+
+  if (method === "session.set_window_label") {
+    const win = s.windows.find((w) => w.window_id === payload.window_id);
+    if (win) win.label = payload.label;
+    save(s);
+    console.log(JSON.stringify({ ok: true }));
+    process.exit(0);
+  }
+
+  if (method === "session.focus_block") {
+    const found = findBlock(s, payload.block_id);
+    if (found) {
+      s.activeWindowId = found.win.window_id;
+      found.win.focused_block_id = payload.block_id;
+    }
+    save(s);
+    console.log(JSON.stringify({ ok: true }));
+    process.exit(0);
+  }
+
+  save(s);
+  console.log(JSON.stringify({ ok: true }));
+  process.exit(0);
+}
+
+process.exit(0);
+`;
+
+const FAKE_AGENT_SCRIPT = `#!/usr/bin/env node
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const args = process.argv.slice(2);
+const stateDir = process.env.REX_AGENTS_STATE_DIR;
+const workerId = process.env.REX_AGENT_RUN_ID || process.env.REX_AGENT_WORKER_ID;
+const lifecycle = process.env.REX_AGENT_LIFECYCLE || "ephemeral";
+const mode = process.env.FAKE_AGENT_MODE || "result";
+const outFile = process.env.FAKE_REX_OUT_FILE;
+const exitFile = process.env.FAKE_REX_EXIT_FILE;
+const stdinFile = process.env.FAKE_REX_STDIN_FILE;
+const queueLog = process.env.FAKE_AGENT_QUEUE_LOG;
+
+// Support codex native queue subcommand: fake-agent queue --thread <sid> --message <msg>
+if (args[0] === "queue") {
+  if (queueLog) {
+    writeFileSync(queueLog, JSON.stringify({ args }), "utf8");
+  }
+  const threadIdx = args.indexOf("--thread");
+  const msgIdx = args.indexOf("--message");
+  const threadId = threadIdx >= 0 ? args[threadIdx + 1] : null;
+  const msg = msgIdx >= 0 ? args[msgIdx + 1] : "";
+  // Find matching worker in stateDir and write next turn result.
+  const workersRoot = join(stateDir, "workers");
+  if (existsSync(workersRoot)) {
+    const { readdirSync } = await import("node:fs");
+    for (const id of readdirSync(workersRoot)) {
+      const recPath = join(workersRoot, id, "worker.json");
+      if (!existsSync(recPath)) continue;
+      const rec = JSON.parse(readFileSync(recPath, "utf8"));
+      if (rec.sessionId === threadId) {
+        const ptr = JSON.parse(readFileSync(join(workersRoot, id, "turn.json"), "utf8"));
+        const resPath = join(workersRoot, id, "turns", ptr.seq + "-result.json");
+        writeFileSync(resPath, JSON.stringify({
+          version: 1,
+          workerId: id,
+          seq: ptr.seq,
+          outcome: "completed",
+          assistantText: "queued reply: " + msg,
+          reason: null,
+          sessionId: threadId,
+          transcriptPath: null,
+          finishedAt: Date.now(),
+        }));
+      }
+    }
+  }
+  process.exit(0);
+}
+
+function writeResult(seq, text) {
+  const turnsDir = join(stateDir, "workers", workerId, "turns");
+  mkdirSync(turnsDir, { recursive: true });
+  writeFileSync(
+    join(turnsDir, seq + "-result.json"),
+    JSON.stringify({
+      version: 1,
+      workerId,
+      seq,
+      outcome: "completed",
+      assistantText: text,
+      reason: null,
+      sessionId: "sess-thread-" + workerId.slice(0, 8),
+      transcriptPath: null,
+      finishedAt: Date.now(),
+    }),
+  );
+}
+
+if (mode === "dirty") {
+  writeFileSync(join(process.cwd(), "worker-edit.txt"), "edited by worker\\n");
+  writeResult(1, "created worker-edit.txt");
+  if (exitFile) writeFileSync(exitFile, JSON.stringify({ code: 0 }));
+  process.exit(0);
+}
+
+if (mode === "no-result-exit") {
+  if (outFile) writeFileSync(outFile, "plain terminal output line 1\\nfinal screen summary\\n");
+  if (exitFile) writeFileSync(exitFile, JSON.stringify({ code: 0 }));
+  process.exit(0);
+}
+
+if (mode === "hang") {
+  if (outFile) writeFileSync(outFile, "still thinking...\\n");
+  setInterval(() => {}, 1000);
+} else if (lifecycle === "persistent") {
+  if (outFile) writeFileSync(outFile, "persistent ready\\n");
+  const prompt1 = readFileSync(join(stateDir, "workers", workerId, "turns", "1-prompt.md"), "utf8");
+  writeResult(1, "turn 1 handled: " + prompt1.trim());
+  let handledSeq = 1;
+  setInterval(() => {
+    try {
+      const ptr = JSON.parse(readFileSync(join(stateDir, "workers", workerId, "turn.json"), "utf8"));
+      if (ptr.seq > handledSeq && stdinFile && existsSync(stdinFile)) {
+        const written = readFileSync(stdinFile, "utf8");
+        if (written.trim().length > 0) {
+          handledSeq = ptr.seq;
+          writeResult(ptr.seq, "turn " + ptr.seq + " handled: " + written.trim());
+        }
+      }
+    } catch {
+      // Wait for next poll.
+    }
+  }, 50);
+} else {
+  if (outFile) writeFileSync(outFile, "ephemeral done\\n");
+  const prompt1 = readFileSync(join(stateDir, "workers", workerId, "turns", "1-prompt.md"), "utf8");
+  writeResult(1, "completed: " + prompt1.trim());
+  if (exitFile) writeFileSync(exitFile, JSON.stringify({ code: 0 }));
+  process.exit(0);
+}
+`;
+
+describe("layout and runtime", () => {
+  let rootDir: string;
+  let stateFile: string;
+  let fakeRexPath: string;
+  let fakeAgentPath: string;
+  let repoDir: string;
+  const savedEnv: Record<string, string | undefined> = {};
+
+  async function readRexState(): Promise<FakeRexState> {
+    return JSON.parse(await readFile(stateFile, "utf8")) as FakeRexState;
+  }
+
+  async function writeRexState(state: FakeRexState): Promise<void> {
+    await writeFile(stateFile, JSON.stringify(state, null, 2), "utf8");
+  }
+
+  beforeEach(async () => {
+    rootDir = await mkdtemp(join(tmpdir(), "rex-agents-rt-"));
+    stateFile = join(rootDir, "rex-state.json");
+    fakeRexPath = join(rootDir, "fake-rex.mjs");
+    fakeAgentPath = join(rootDir, "fake-agent.mjs");
+    repoDir = join(rootDir, "repo");
+    const rexTmp = join(rootDir, "rex-tmp");
+    await mkdir(rexTmp, { recursive: true });
+    await initGitRepo(repoDir);
+
+    await writeFile(fakeRexPath, FAKE_REX_SCRIPT, "utf8");
+    await chmod(fakeRexPath, 0o755);
+    await writeFile(fakeAgentPath, FAKE_AGENT_SCRIPT, "utf8");
+    await chmod(fakeAgentPath, 0o755);
+
+    const initialRex: FakeRexState = {
+      sessionId: "sess-main",
+      activeWindowId: "win-parent",
+      parentWindowId: "win-parent",
+      parentBlockId: "blk-parent",
+      terminalCols: 160,
+      terminalRows: 50,
+      nextId: 10,
+      windows: [
+        {
+          window_id: "win-parent",
+          label: "main",
+          focused_block_id: "blk-parent",
+          layers: [
+            {
+              layer_id: "layer-tiled-1",
+              kind: "tiled",
+              state: "normal",
+              blocks: [{ block_id: "blk-parent", label: "coordinator" }],
+            },
+          ],
+        },
+      ],
+      blocks: {
+        "blk-parent": {
+          pid: process.pid,
+          exitCode: null,
+          capture: "",
+          writes: [],
+          stdinFile: null,
+        },
+      },
+      calls: [],
+    };
+    await writeRexState(initialRex);
+
+    for (const key of [
+      "REX_AGENTS_STATE_DIR",
+      "REX_AGENTS_CONFIG",
+      "REX_AGENTS_REX",
+      "REX_AGENTS_CLAUDE",
+      "REX_AGENTS_CODEX",
+      "REX_AGENTS_PI",
+      "REX_AGENT_DEPTH",
+      "REX_AGENT_NAME",
+      "FAKE_REX_STATE",
+      "FAKE_REX_TMP",
+      "FAKE_AGENT_MODE",
+      "FAKE_AGENT_QUEUE_LOG",
+    ]) {
+      savedEnv[key] = process.env[key];
+    }
+
+    process.env.REX_AGENTS_STATE_DIR = join(rootDir, "state");
+    process.env.REX_AGENTS_CONFIG = join(rootDir, "config.json");
+    process.env.REX_AGENTS_REX = fakeRexPath;
+    process.env.REX_AGENTS_CLAUDE = fakeAgentPath;
+    process.env.REX_AGENTS_CODEX = fakeAgentPath;
+    process.env.REX_AGENTS_PI = fakeAgentPath;
+    process.env.FAKE_REX_STATE = stateFile;
+    process.env.FAKE_REX_TMP = rexTmp;
+    delete process.env.REX_AGENT_DEPTH;
+    delete process.env.REX_AGENT_NAME;
+    delete process.env.FAKE_AGENT_MODE;
+    delete process.env.FAKE_AGENT_QUEUE_LOG;
+  });
+
+  afterEach(async () => {
+    // Clean up any lingering spawned test processes.
+    try {
+      const s = await readRexState();
+      for (const [id, info] of Object.entries(s.blocks)) {
+        if (id !== "blk-parent" && info.pid) {
+          try {
+            process.kill(-info.pid, "SIGKILL");
+          } catch {
+            try {
+              process.kill(info.pid, "SIGKILL");
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await rm(rootDir, { recursive: true, force: true });
+  });
+
+  it("formats worker labels and adapts drawer/split/tab layouts plus live switching", async () => {
+    expect(workerPaneLabel("reviewer", "claude")).toBe("↳ reviewer [claude]");
+    expect(workerPaneLabel("reviewer", "claude", "done")).toBe("✓ reviewer [claude]");
+    expect(workerPaneLabel("reviewer", "claude", "taken_over")).toBe("reviewer [claude]");
+
+    // No drawer yet -> toggle returns none.
+    expect(await toggleWindowDrawer("sess-main", "win-parent")).toEqual({ action: "none" });
+
+    // First drawer opens minimized in parent window.
+    const d1 = await openWorkerPane({
+      sessionId: "sess-main",
+      parentWindowId: "win-parent",
+      parentBlockId: "blk-parent",
+      layout: "drawer",
+      startMinimized: true,
+      keepOpen: false,
+      label: workerPaneLabel("d1", "claude"),
+      cwd: repoDir,
+      argv: ["sleep", "5"],
+    });
+    expect(d1.actualLayout).toBe("drawer");
+    expect(d1.location.layerId).toBeTruthy();
+
+    // Toggle opens minimized drawer, then minimizes it again.
+    const opened = await toggleWindowDrawer("sess-main", "win-parent");
+    expect(opened.action).toBe("opened");
+    const minimized = await toggleWindowDrawer("sess-main", "win-parent");
+    expect(minimized.action).toBe("minimized");
+
+    // Second drawer in same parent window overflows cleanly to adjacent tab.
+    const d2 = await openWorkerPane({
+      sessionId: "sess-main",
+      parentWindowId: "win-parent",
+      parentBlockId: "blk-parent",
+      layout: "drawer",
+      startMinimized: true,
+      keepOpen: false,
+      label: workerPaneLabel("d2", "codex"),
+      cwd: repoDir,
+      argv: ["sleep", "5"],
+    });
+    expect(d2.actualLayout).toBe("tab");
+    expect(d2.location.windowId).not.toBe("win-parent");
+
+    // Split on wide terminal: 1->2 horizontal, 2->3 vertical, 3+ -> adjacent tab.
+    const sp1 = await openWorkerPane({
+      sessionId: "sess-main",
+      parentWindowId: "win-parent",
+      parentBlockId: "blk-parent",
+      layout: "split",
+      startMinimized: false,
+      keepOpen: false,
+      label: "s1",
+      cwd: repoDir,
+      argv: ["sleep", "5"],
+    });
+    expect(sp1.actualLayout).toBe("split");
+
+    const sp2 = await openWorkerPane({
+      sessionId: "sess-main",
+      parentWindowId: "win-parent",
+      parentBlockId: "blk-parent",
+      layout: "split",
+      startMinimized: false,
+      keepOpen: false,
+      label: "s2",
+      cwd: repoDir,
+      argv: ["sleep", "5"],
+    });
+    expect(sp2.actualLayout).toBe("split");
+
+    const sp3 = await openWorkerPane({
+      sessionId: "sess-main",
+      parentWindowId: "win-parent",
+      parentBlockId: "blk-parent",
+      layout: "split",
+      startMinimized: false,
+      keepOpen: false,
+      label: "s3",
+      cwd: repoDir,
+      argv: ["sleep", "5"],
+    });
+    expect(sp3.actualLayout).toBe("tab");
+
+    const rexState = await readRexState();
+    const splitCalls = rexState.calls.filter((c) => c.method === "session.new_split");
+    expect(splitCalls.length).toBe(2);
+    expect((splitCalls[0]?.payload as { direction?: string } | undefined)?.direction).toBe(
+      "horizontal",
+    );
+    expect((splitCalls[1]?.payload as { direction?: string } | undefined)?.direction).toBe(
+      "vertical",
+    );
+
+    // Narrow terminal (<120 cols) falls back to tab on split request.
+    rexState.terminalCols = 90;
+    await writeRexState(rexState);
+    const narrow = await openWorkerPane({
+      sessionId: "sess-main",
+      parentWindowId: "win-parent",
+      parentBlockId: "blk-parent",
+      layout: "split",
+      startMinimized: false,
+      keepOpen: false,
+      label: "narrow",
+      cwd: repoDir,
+      argv: ["sleep", "5"],
+    });
+    expect(narrow.actualLayout).toBe("tab");
+  });
+
+  it("delegates an ephemeral worker, collects inbox, cleans worktree, and closes unfocused pane", async () => {
+    await sendAgentMessage({
+      from: "peer-1",
+      to: "coordinator",
+      body: "heads up from peer",
+      sessionId: "sess-main",
+    });
+
+    const report = await delegateWorker({
+      agent: "claude",
+      name: "Auth Check",
+      task: "audit auth flow",
+      cwd: repoDir,
+      worktree: true,
+    });
+
+    expect(report.worker.name).toBe("auth-check");
+    expect(report.worker.status).toBe("completed");
+    expect(report.worker.rex).toBeNull();
+    expect(report.worker.worktree?.removedAt).toBeTypeOf("number");
+    expect(report.result?.assistantText).toContain("completed: audit auth flow");
+    expect(report.inbox.length).toBe(1);
+    expect(report.formatted).toContain("heads up from peer");
+  });
+
+  it("preserves dirty worktree and keeps focused pane open with done label", async () => {
+    process.env.FAKE_AGENT_MODE = "dirty";
+    const report = await delegateWorker({
+      agent: "claude",
+      name: "editor",
+      task: "make edits",
+      cwd: repoDir,
+      worktree: true,
+      keepOpen: true,
+    });
+
+    expect(report.worker.status).toBe("completed");
+    expect(report.worker.worktree?.removedAt).toBeUndefined();
+    expect(report.worker.worktree?.keptReason).toContain("uncommitted changes");
+    expect(report.worker.worktree?.diffStat).toContain("worker-edit.txt");
+    expect(report.worker.rex).not.toBeNull();
+
+    // Verify focused pane stays open and gets ✓ label when keepOpen is false.
+    const focusedWorker = { ...report.worker, keepOpen: false };
+    const s = await readRexState();
+    const blockId = focusedWorker.rex?.blockId ?? "";
+    for (const w of s.windows) {
+      for (const l of w.layers) {
+        if (l.blocks.some((b) => b.block_id === blockId)) {
+          s.activeWindowId = w.window_id;
+          w.focused_block_id = blockId;
+          l.state = "normal";
+        }
+      }
+    }
+    await writeRexState(s);
+
+    const closeRes = await closeWorkerPaneIfUnfocused(focusedWorker);
+    expect(closeRes).toEqual({ closed: false, reason: "focused" });
+    const afterState = await readRexState();
+    const labeled = afterState.windows
+      .flatMap((w) => w.layers)
+      .flatMap((l) => l.blocks)
+      .find((b) => b.block_id === blockId);
+    expect(labeled?.label).toBe("✓ editor [claude]");
+  });
+
+  it("captures screenTail when an ephemeral worker exits cleanly without a structured result", async () => {
+    process.env.FAKE_AGENT_MODE = "no-result-exit";
+    const report = await delegateWorker({
+      agent: "claude",
+      name: "plain-exit",
+      task: "run something",
+      cwd: repoDir,
+    });
+    expect(report.worker.status).toBe("completed");
+    expect(report.result).toBeNull();
+    expect(report.worker.diagnostic).toContain("final screen summary");
+  });
+
+  it("supports persistent workers across turns, live layout switching, and clean close", async () => {
+    const turn1 = await delegateWorker({
+      agent: "claude",
+      name: "pair",
+      lifecycle: "persistent",
+      task: "first question",
+      cwd: repoDir,
+      worktree: true,
+    });
+    expect(turn1.worker.status).toBe("idle");
+    expect(turn1.worker.rex).not.toBeNull();
+    expect(turn1.result?.assistantText).toContain("turn 1 handled: first question");
+
+    // Live layout switch: drawer -> split -> tab -> drawer while keeping same blockId.
+    const origBlockId = turn1.worker.rex?.blockId;
+    const asSplit = await changeWorkerLayout("pair", "split");
+    expect(asSplit.layout).toBe("split");
+    expect(asSplit.rex?.blockId).toBe(origBlockId);
+
+    const asTab = await changeWorkerLayout("pair", "tab");
+    expect(asTab.layout).toBe("tab");
+    expect(asTab.rex?.blockId).toBe(origBlockId);
+    expect(asTab.rex?.windowId).not.toBe("win-parent");
+
+    const asDrawer = await switchWorkerLayout(asTab, "drawer");
+    expect(asDrawer.layout).toBe("drawer");
+    expect(asDrawer.location.blockId).toBe(origBlockId);
+
+    // Send Turn 2 via bracketed paste into live Rex block.
+    const turn2 = await sendToWorker("pair", "second question");
+    expect(turn2.worker.status).toBe("idle");
+    expect(turn2.worker.turnSeq).toBe(2);
+    expect(turn2.result?.assistantText).toContain("turn 2 handled:");
+    expect(turn2.result?.assistantText).toContain("second question");
+
+    // Inspect returns screenTail and latestResult.
+    const inspected = await inspectWorker("pair");
+    expect(inspected.latestResult?.seq).toBe(2);
+    expect(inspected.screenTail).toContain("persistent ready");
+
+    // Close terminates process, closes pane, and cleans unchanged worktree.
+    const closed = await closeWorker("pair");
+    expect(closed.status).toBe("completed");
+    expect(closed.rex).toBeNull();
+    expect(closed.worktree?.removedAt).toBeTypeOf("number");
+  });
+
+  it("uses native queue argv for codex persistent workers when sessionId is present", async () => {
+    const queueLog = join(rootDir, "codex-queue.json");
+    process.env.FAKE_AGENT_QUEUE_LOG = queueLog;
+
+    const turn1 = await delegateWorker({
+      agent: "codex",
+      name: "codex-pair",
+      lifecycle: "persistent",
+      task: "initial codex task",
+      cwd: repoDir,
+    });
+    expect(turn1.worker.status).toBe("idle");
+    expect(turn1.worker.sessionId).toMatch(/^sess-thread-/);
+
+    const turn2 = await sendToWorker("codex-pair", "follow-up via native queue");
+    expect(turn2.worker.status).toBe("idle");
+    expect(turn2.result?.assistantText).toBe("queued reply: follow-up via native queue");
+
+    const logged = JSON.parse(await readFile(queueLog, "utf8")) as { args: string[] };
+    expect(logged.args).toContain("queue");
+    expect(logged.args).toContain("--thread");
+
+    await closeWorker("codex-pair");
+  });
+
+  it("enforces depth, concurrency, and same-repo concurrent writer guards, plus cancel, wait timeout, and takeover", async () => {
+    // Depth guard.
+    await writeFile(
+      join(rootDir, "config.json"),
+      JSON.stringify({ maxConcurrent: 2, maxDepth: 2 }),
+      "utf8",
+    );
+    process.env.REX_AGENT_DEPTH = "2";
+    await expect(
+      delegateWorker({ agent: "claude", task: "too deep", cwd: repoDir }),
+    ).rejects.toThrow(/Max delegation depth/i);
+    delete process.env.REX_AGENT_DEPTH;
+
+    // Launch a long-running write worker in repoDir (background).
+    process.env.FAKE_AGENT_MODE = "hang";
+    const bg1 = await delegateWorker({
+      agent: "claude",
+      name: "writer-1",
+      task: "long write",
+      cwd: repoDir,
+      background: true,
+    });
+    expect(bg1.worker.status).toBe("working");
+
+    // Same-repo concurrent writer guard blocks second non-worktree write worker.
+    await expect(
+      delegateWorker({
+        agent: "claude",
+        name: "writer-2",
+        task: "conflict write",
+        cwd: repoDir,
+        background: true,
+      }),
+    ).rejects.toThrow(/worktree: true/i);
+
+    // Read-only worker is allowed concurrently in same repo.
+    const bg2 = await delegateWorker({
+      agent: "claude",
+      name: "reader-1",
+      access: "read",
+      task: "inspect repo",
+      cwd: repoDir,
+      background: true,
+    });
+    expect(bg2.worker.status).toBe("working");
+
+    // Concurrency guard (maxConcurrent = 2) rejects 3rd active worker.
+    await expect(
+      delegateWorker({
+        agent: "claude",
+        name: "third",
+        access: "read",
+        task: "over limit",
+        cwd: repoDir,
+        background: true,
+      }),
+    ).rejects.toThrow(/Max concurrent workers/i);
+
+    // waitForWorkers times out cleanly without killing worker.
+    const waited = await waitForWorkers(["writer-1"], { timeoutSeconds: 0.15 });
+    expect(waited[0]?.worker.status).toBe("working");
+    expect(waited[0]?.result).toBeNull();
+
+    // Takeover claims writer-1 and blocks cancel/close.
+    const take1 = await takeoverWorker("writer-1");
+    expect(take1.status).toBe("claimed");
+    expect(take1.worker.status).toBe("taken_over");
+    const take2 = await takeoverWorker("writer-1");
+    expect(take2.status).toBe("already");
+    await expect(cancelWorker("writer-1")).rejects.toThrow(/taken over/i);
+
+    // Cancel reader-1 cleanly terminates it.
+    const cancelled = await cancelWorker("reader-1");
+    expect(cancelled.status).toBe("cancelled");
+    expect(cancelled.rex).toBeNull();
+
+    // listSessionWorkers and helper checks.
+    const all = await listSessionWorkers({ sessionId: "sess-main" });
+    expect(all.length).toBe(2);
+    const activeOnly = await listSessionWorkers({ sessionId: "sess-main", includeTerminal: false });
+    expect(activeOnly.length).toBe(0);
+
+    expect(findWorker(all, "reader")?.id).toBe(bg2.worker.id);
+    if (take1.worker.rex) {
+      expect(findWorker(all, take1.worker.rex.blockId)?.id).toBe(take1.worker.id);
+    }
+    expect(sanitizeName("  My Worker!! ", "fallback")).toBe("my-worker");
+    expect((await readWorker(bg2.worker.id)).status).toBe("cancelled");
+  });
+});
