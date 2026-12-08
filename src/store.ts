@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import {
   access,
   chmod,
+  link,
   mkdir,
   open,
   readdir,
@@ -10,6 +11,7 @@ import {
   rename,
   rm,
   stat,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -168,20 +170,19 @@ export async function readTurnPointer(workerId: string): Promise<TurnPointer | n
   return raw ? parseSchema(TurnPointerSchema, raw) : null;
 }
 
-export async function writeTurnResult(result: TurnResult): Promise<boolean> {
+export async function writeTurnResultOnce(result: TurnResult): Promise<boolean> {
   const target = workerPaths(result.workerId).turnResult(result.seq);
   await ensurePrivateDir(dirname(target));
+  const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  await writeFile(tmp, `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 });
   try {
-    const fh = await open(target, "wx", 0o600);
-    try {
-      await fh.writeFile(`${JSON.stringify(result, null, 2)}\n`, "utf8");
-    } finally {
-      await fh.close();
-    }
+    await link(tmp, target);
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
     throw error;
+  } finally {
+    await unlink(tmp).catch(() => undefined);
   }
 }
 
@@ -239,7 +240,7 @@ export async function listMessages(): Promise<AgentMessage[]> {
       const raw = await readJsonOrNull(join(messagesDir(), name));
       if (raw) out.push(parseSchema(AgentMessageSchema, raw));
     } catch {
-      // Ignore corrupt message files.
+      continue;
     }
   }
   return out;

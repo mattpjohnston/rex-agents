@@ -259,13 +259,16 @@ export async function terminalSize(
   location: RexLocation,
 ): Promise<{ cols: number; rows: number } | null> {
   try {
-    const reply = await rexApiCall("block.method", {
-      session_id: location.sessionId,
-      block_id: location.blockId,
-      method: "com.superlogical.terminal.size",
-      args: {},
-    });
-    const cols = typeof reply.cols === "number" ? reply.cols : null;
+    const reply = await rexJson([
+      "block",
+      "call",
+      "-s",
+      location.sessionId,
+      "-b",
+      location.blockId,
+      "size",
+    ]);
+    const cols = typeof reply.columns === "number" ? reply.columns : null;
     const rows = typeof reply.rows === "number" ? reply.rows : null;
     return cols && rows ? { cols, rows } : null;
   } catch {
@@ -432,13 +435,13 @@ export async function moveBlock(options: {
 
 export async function swapBlocks(
   sessionId: string,
-  firstBlockId: string,
-  secondBlockId: string,
+  blockId: string,
+  otherBlockId: string,
 ): Promise<void> {
   await rexApiCall("session.swap_blocks", {
     session_id: sessionId,
-    first_block_id: firstBlockId,
-    second_block_id: secondBlockId,
+    block_id: blockId,
+    other_block_id: otherBlockId,
   });
 }
 
@@ -500,12 +503,16 @@ export async function focusBlock(location: RexLocation): Promise<void> {
 }
 
 export async function terminalWrite(location: RexLocation, data: string): Promise<void> {
-  await rexApiCall("block.method", {
-    session_id: location.sessionId,
-    block_id: location.blockId,
-    method: "com.superlogical.terminal.write",
-    args: { data },
-  });
+  await rexJson([
+    "block",
+    "call",
+    "-s",
+    location.sessionId,
+    "-b",
+    location.blockId,
+    "write",
+    JSON.stringify({ data }),
+  ]);
 }
 
 export async function inspectProcessAt(location: RexLocation): Promise<ProcessStatus> {
@@ -549,12 +556,15 @@ export async function observeProcess(
 
 export async function programStatus(location: RexLocation): Promise<ProgramStatusRecord[]> {
   try {
-    const reply = await rexApiCall("block.method", {
-      session_id: location.sessionId,
-      block_id: location.blockId,
-      method: "com.superlogical.terminal.program_status",
-      args: {},
-    });
+    const reply = await rexJson([
+      "block",
+      "call",
+      "-s",
+      location.sessionId,
+      "-b",
+      location.blockId,
+      "program_status",
+    ]);
     if (!Array.isArray(reply.records)) return [];
     const out: ProgramStatusRecord[] = [];
     for (const raw of reply.records) {
@@ -639,17 +649,19 @@ export class RexEvents {
     const lines = createInterface({ input: child.stdout });
     lines.on("line", (line) => {
       if (line.length > 1024 * 1024) return;
+      let parsed: unknown;
       try {
-        const event = parseBlockEvent(JSON.parse(line));
-        if (
-          event &&
-          this.watched.has(event.blockId) &&
-          (event.name === "child_exited" || event.name === "program_status_changed")
-        ) {
-          this.changes.emit(event.blockId, event);
-        }
+        parsed = JSON.parse(line) as unknown;
       } catch {
-        // Ignore non-block events.
+        return;
+      }
+      const event = parseBlockEvent(parsed);
+      if (
+        event &&
+        this.watched.has(event.blockId) &&
+        (event.name === "child_exited" || event.name === "program_status_changed")
+      ) {
+        this.changes.emit(event.blockId, event);
       }
     });
     child.on("error", () => undefined);
