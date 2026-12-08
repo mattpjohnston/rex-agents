@@ -1,20 +1,10 @@
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import {
-  appendMessage,
-  isTakenOver,
-  readTurnPointer,
-  readWorkerOrNull,
-  writeTurnResultOnce,
-} from "./store.ts";
-import type { AgentMessage, TurnOutcome, TurnResult, WorkerRecord } from "./types.ts";
+import { sendAgentMessage } from "./messages.ts";
+import { isTakenOver, readTurnPointer, readWorkerOrNull, writeTurnResultOnce } from "./store.ts";
+import { isRecord, type TurnOutcome, type TurnResult, type WorkerRecord } from "./types.ts";
 
 export type HookKind = "claude-stop" | "codex-stop" | "agy-stop";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 function isAssistantRole(value: unknown): boolean {
   return value === "assistant" || value === "model";
@@ -208,16 +198,12 @@ export async function notifyParentCompletion(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
   const preview = completionPreview(result);
-  const message: AgentMessage = {
-    version: 1,
-    id: randomBytes(8).toString("hex"),
+  await sendAgentMessage({
     from: worker.name,
     to: worker.parentName?.trim() || "coordinator",
     body: `[turn ${result.seq} ${result.outcome}] ${preview}`,
     sessionId: worker.parentSessionId,
-    createdAt: Date.now(),
-  };
-  await appendMessage(message).catch(() => undefined);
+  }).catch(() => undefined);
 
   const threadId = worker.parentThreadId?.trim();
   if (worker.notifyParent !== false && worker.parentAgent === "codex" && threadId) {

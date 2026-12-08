@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   ADAPTERS,
   buildAdapterLaunch,
-  buildRemoteAdapterLaunch,
   findExecutable,
   type AdapterLaunchOptions,
 } from "../src/adapters.ts";
@@ -18,6 +17,9 @@ const savedEnv: Record<string, string | undefined> = {};
 const ENV_KEYS = [
   "PATH",
   "REX_AGENTS_STATE_DIR",
+  "REX_AGENTS_CONFIG",
+  "REX_AGENTS_REX",
+  "REX_AGENTS_BIN",
   "REX_AGENTS_CLAUDE",
   "REX_AGENTS_CODEX",
   "REX_AGENTS_PI",
@@ -75,6 +77,9 @@ beforeEach(async () => {
 
   process.env.PATH = binDir;
   process.env.REX_AGENTS_STATE_DIR = stateRoot;
+  delete process.env.REX_AGENTS_CONFIG;
+  delete process.env.REX_AGENTS_REX;
+  delete process.env.REX_AGENTS_BIN;
   delete process.env.REX_AGENTS_CLAUDE;
   delete process.env.REX_AGENTS_CODEX;
   delete process.env.REX_AGENTS_PI;
@@ -139,6 +144,14 @@ describe("buildAdapterLaunch and environment wrapping", () => {
     const { envEntries, cliArgs } = stripEnvPrefix(spec.argv);
     expect(envEntries).toEqual(Object.entries(spec.env).map(([k, v]) => `${k}=${v}`));
     expect(cliArgs[0]).toBe(claudeStub);
+
+    process.env.REX_AGENTS_CONFIG = "/tmp/custom-config.json";
+    process.env.REX_AGENTS_REX = "/tmp/custom-rex";
+    process.env.REX_AGENTS_BIN = "/tmp/custom-bin.mjs";
+    const withPassthrough = await buildAdapterLaunch(makeOptions({ agent: "claude", depth: 1 }));
+    expect(withPassthrough.env.REX_AGENTS_CONFIG).toBe("/tmp/custom-config.json");
+    expect(withPassthrough.env.REX_AGENTS_REX).toBe("/tmp/custom-rex");
+    expect(withPassthrough.env.REX_AGENTS_BIN).toBe("/tmp/custom-bin.mjs");
   });
 
   it("prefers adapter envBinKey over defaultBin on PATH", async () => {
@@ -464,7 +477,7 @@ describe("remote adapter launch", () => {
     expect(claudeScript).not.toContain("rex-agents.mjs");
     expect(claudeScript).not.toContain(stateRoot);
 
-    const piSpec = await buildRemoteAdapterLaunch(
+    const piSpec = await buildAdapterLaunch(
       makeOptions({
         agent: "pi",
         access: "inspect",
@@ -473,6 +486,7 @@ describe("remote adapter launch", () => {
         continueSessionId: "pi-remote-2",
         cwd: "",
         prompt: "Check logs",
+        remote: true,
       }),
     );
     expect(piSpec.env).toEqual({});
@@ -484,7 +498,7 @@ describe("remote adapter launch", () => {
     expect(piSpec.argv[2]).not.toContain("pi-reporter.ts");
     expect(piSpec.argv[2]).not.toContain("--session-dir");
 
-    const codexSpec = await buildRemoteAdapterLaunch(
+    const codexSpec = await buildAdapterLaunch(
       makeOptions({
         agent: "codex",
         access: "write",
@@ -492,6 +506,7 @@ describe("remote adapter launch", () => {
         effort: "high",
         cwd: "/srv/app",
         prompt: "Run tests",
+        remote: true,
       }),
     );
     expect(codexSpec.argv).toEqual([
@@ -500,13 +515,14 @@ describe("remote adapter launch", () => {
       "cd -- '/srv/app' && exec 'codex' '-s' 'workspace-write' '-a' 'on-request' '-m' 'gpt-5.4' '-c' 'model_reasoning_effort=\"high\"' 'Run tests'",
     ]);
 
-    const agySpec = await buildRemoteAdapterLaunch(
+    const agySpec = await buildAdapterLaunch(
       makeOptions({
         agent: "agy",
         access: "read",
         effort: "medium",
         cwd: undefined,
         prompt: "Summarize diff",
+        remote: true,
       }),
     );
     expect(agySpec.argv).toEqual([

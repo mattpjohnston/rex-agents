@@ -26,7 +26,7 @@ export type LayoutMode = Static<typeof LayoutMode>;
 export const WorkerLifecycle = Type.Union([Type.Literal("ephemeral"), Type.Literal("persistent")]);
 export type WorkerLifecycle = Static<typeof WorkerLifecycle>;
 
-export const WorkerStatus = Type.Union([
+const WorkerStatus = Type.Union([
   Type.Literal("starting"),
   Type.Literal("working"),
   Type.Literal("waiting"),
@@ -38,7 +38,7 @@ export const WorkerStatus = Type.Union([
 ]);
 export type WorkerStatus = Static<typeof WorkerStatus>;
 
-export const TurnOutcome = Type.Union([
+const TurnOutcome = Type.Union([
   Type.Literal("completed"),
   Type.Literal("incomplete"),
   Type.Literal("aborted"),
@@ -57,7 +57,7 @@ export const EffortLevel = Type.Union([
 ]);
 export type EffortLevel = Static<typeof EffortLevel>;
 
-export const RexLocationSchema = Type.Object({
+const RexLocationSchema = Type.Object({
   sessionId: Type.String(),
   windowId: Type.Union([Type.String(), Type.Null()]),
   blockId: Type.String(),
@@ -66,7 +66,7 @@ export const RexLocationSchema = Type.Object({
 });
 export type RexLocation = Static<typeof RexLocationSchema>;
 
-export const WorktreeInfoSchema = Type.Object({
+const WorktreeInfoSchema = Type.Object({
   path: Type.String(),
   branch: Type.String(),
   base: Type.String(),
@@ -78,7 +78,7 @@ export const WorktreeInfoSchema = Type.Object({
 });
 export type WorktreeInfo = Static<typeof WorktreeInfoSchema>;
 
-export const WaitingInfoSchema = Type.Object({
+const WaitingInfoSchema = Type.Object({
   kind: Type.String(),
   title: Type.String(),
   since: Type.String(),
@@ -174,15 +174,7 @@ export const ConfigSchema = Type.Object(
   { additionalProperties: false },
 );
 
-export interface Config {
-  maxConcurrent: number;
-  maxDepth: number;
-  defaultLayout: LayoutMode;
-  startMinimized: boolean;
-  keepOpen: boolean;
-  keepWorkersForDays: number;
-  autoNotifyParent: boolean;
-}
+export type Config = Required<Static<typeof ConfigSchema>>;
 
 export const DEFAULT_CONFIG: Config = {
   maxConcurrent: 6,
@@ -211,6 +203,10 @@ export function isTerminalStatus(status: WorkerStatus): boolean {
     status === "cancelled" ||
     status === "taken_over"
   );
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 export function errorText(error: unknown): string {

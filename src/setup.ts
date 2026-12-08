@@ -3,16 +3,17 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isRecord } from "./types.ts";
 
-export type HookFileStatus = "added" | "updated" | "unchanged";
+type HookFileStatus = "added" | "updated" | "unchanged";
 
-export interface HookInstallOutcome {
+interface HookInstallOutcome {
   path: string;
   status: HookFileStatus;
   command: string;
 }
 
-export interface SetupApplyResult {
+interface SetupApplyResult {
   codex: HookInstallOutcome;
   agy: HookInstallOutcome;
   dryRun: boolean;
@@ -20,7 +21,7 @@ export interface SetupApplyResult {
 
 const HOOK_TIMEOUT_SECONDS = 10;
 
-export function defaultBinPath(): string {
+function defaultBinPath(): string {
   return fileURLToPath(new URL("../bin/rex-agents.mjs", import.meta.url));
 }
 
@@ -28,16 +29,16 @@ export function defaultRepoRoot(): string {
   return fileURLToPath(new URL("..", import.meta.url)).replace(/\/$/, "");
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+function posixQuote(arg: string): string {
+  return `'${arg.replace(/'/g, "'\\''")}'`;
 }
 
 function shellQuote(arg: string): string {
-  return /^[a-zA-Z0-9._/@:-]+$/.test(arg) ? arg : JSON.stringify(arg);
+  return /^[a-zA-Z0-9._/@:-]+$/.test(arg) ? arg : posixQuote(arg);
 }
 
 function buildHookCommand(binPath: string, hookKind: "codex-stop" | "agy-stop"): string {
-  return `node ${shellQuote(binPath)} hook ${hookKind}`;
+  return `${posixQuote(process.execPath)} ${posixQuote(binPath)} hook ${hookKind}`;
 }
 
 function isManagedHookCommand(value: unknown, hookKind: "codex-stop" | "agy-stop"): boolean {
@@ -51,7 +52,7 @@ async function readJsonObjectOrEmpty(filePath: string): Promise<Record<string, u
     const raw = await readFile(filePath, "utf8");
     if (!raw.trim()) return {};
     const parsed: unknown = JSON.parse(raw);
-    if (!isObject(parsed)) {
+    if (!isRecord(parsed)) {
       throw new Error(`Expected JSON object in ${filePath}`);
     }
     return parsed;
@@ -72,15 +73,15 @@ function mergeCodexStopHook(
   root: Record<string, unknown>,
   command: string,
 ): { next: Record<string, unknown>; status: HookFileStatus } {
-  const existingHooks = isObject(root.hooks) ? { ...root.hooks } : {};
+  const existingHooks = isRecord(root.hooks) ? { ...root.hooks } : {};
   const existingStop = Array.isArray(existingHooks.Stop) ? [...existingHooks.Stop] : [];
 
   for (let i = 0; i < existingStop.length; i += 1) {
     const group = existingStop[i];
-    if (!isObject(group) || !Array.isArray(group.hooks)) continue;
+    if (!isRecord(group) || !Array.isArray(group.hooks)) continue;
     for (let j = 0; j < group.hooks.length; j += 1) {
       const handler = group.hooks[j];
-      if (!isObject(handler)) continue;
+      if (!isRecord(handler)) continue;
       if (handler.command === command) {
         return { next: root, status: "unchanged" };
       }
@@ -117,20 +118,20 @@ function mergeAgyStopHook(
   command: string,
 ): { next: Record<string, unknown>; status: HookFileStatus } {
   for (const value of Object.values(root)) {
-    if (!isObject(value) || !Array.isArray(value.Stop)) continue;
+    if (!isRecord(value) || !Array.isArray(value.Stop)) continue;
     for (const handler of value.Stop) {
-      if (isObject(handler) && handler.command === command) {
+      if (isRecord(handler) && handler.command === command) {
         return { next: root, status: "unchanged" };
       }
     }
   }
 
-  const existingNamed = isObject(root["rex-agents"]) ? { ...root["rex-agents"] } : {};
+  const existingNamed = isRecord(root["rex-agents"]) ? { ...root["rex-agents"] } : {};
   const existingStop = Array.isArray(existingNamed.Stop) ? [...existingNamed.Stop] : [];
 
   for (let i = 0; i < existingStop.length; i += 1) {
     const handler = existingStop[i];
-    if (isObject(handler) && isManagedHookCommand(handler.command, "agy-stop")) {
+    if (isRecord(handler) && isManagedHookCommand(handler.command, "agy-stop")) {
       existingStop[i] = { ...handler, type: "command", command, timeout: HOOK_TIMEOUT_SECONDS };
       return {
         next: { ...root, "rex-agents": { ...existingNamed, Stop: existingStop } },

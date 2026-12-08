@@ -196,8 +196,8 @@ describe("MCP stdio JSON-RPC server", () => {
         calls.push({ fn: "waitForWorkers", args: { queries, options } });
         return [{ worker, result: makeTurnResult(), inbox: [], formatted: "Wait OK" }];
       },
-      listAvailableHosts: async () => {
-        calls.push({ fn: "listAvailableHosts", args: null });
+      listRexHosts: async () => {
+        calls.push({ fn: "listRexHosts", args: null });
         return [{ id: "host-fedora", label: "Fedora", endpoints: ["ssh://fedora"] }];
       },
       listSessionWorkers: async (options) => {
@@ -365,9 +365,6 @@ describe("MCP stdio JSON-RPC server", () => {
       args: {
         agent: "claude",
         task: "Review diff",
-        lifecycle: "ephemeral",
-        access: "write",
-        layout: "drawer",
       },
     });
 
@@ -394,9 +391,6 @@ describe("MCP stdio JSON-RPC server", () => {
       args: {
         agent: "codex",
         task: "Build on Linux",
-        lifecycle: "ephemeral",
-        access: "write",
-        layout: "drawer",
         host: "Fedora",
         notifyParent: false,
       },
@@ -493,7 +487,7 @@ describe("setup helper", () => {
     const agyPath = join(dir, "gemini", "hooks.json");
     const binPath = join(dir, "bin", "rex-agents.mjs");
 
-    // dryRun must report added without creating files on disk.
+    const posixQuote = (arg: string) => `'${arg.replace(/'/g, "'\\''")}'`;
     const dry = await applyHooksSetup({
       codexHooksPath: codexPath,
       agyHooksPath: agyPath,
@@ -549,7 +543,7 @@ describe("setup helper", () => {
     expect(codexAfterFirst.hooks.Stop).toHaveLength(2);
     expect(codexAfterFirst.hooks.Stop[0]?.hooks[0]?.command).toBe("echo user-stop");
     expect(codexAfterFirst.hooks.Stop[1]?.hooks[0]?.command).toBe(
-      `node ${binPath} hook codex-stop`,
+      `${posixQuote(process.execPath)} ${posixQuote(binPath)} hook codex-stop`,
     );
 
     const agyAfterFirst = JSON.parse(await readFile(agyPath, "utf8")) as {
@@ -558,9 +552,10 @@ describe("setup helper", () => {
     };
     expect(agyAfterFirst["user-linter"].Stop).toHaveLength(1);
     expect(agyAfterFirst["rex-agents"].Stop).toHaveLength(1);
-    expect(agyAfterFirst["rex-agents"].Stop[0]?.command).toBe(`node ${binPath} hook agy-stop`);
+    expect(agyAfterFirst["rex-agents"].Stop[0]?.command).toBe(
+      `${posixQuote(process.execPath)} ${posixQuote(binPath)} hook agy-stop`,
+    );
 
-    // Second run must be a no-op with zero duplication.
     const second = await applyHooksSetup({
       codexHooksPath: codexPath,
       agyHooksPath: agyPath,
@@ -576,8 +571,7 @@ describe("setup helper", () => {
     expect(codexAfterSecond.hooks.Stop).toHaveLength(2);
     expect(agyAfterSecond["rex-agents"].Stop).toHaveLength(1);
 
-    // Updating binPath updates the managed hook in place rather than duplicating.
-    const newBinPath = join(dir, "new-bin", "rex-agents.mjs");
+    const newBinPath = join(dir, "new's bin", "rex-agents.mjs");
     const third = await applyHooksSetup({
       codexHooksPath: codexPath,
       agyHooksPath: agyPath,
@@ -590,10 +584,12 @@ describe("setup helper", () => {
     const agyAfterThird = JSON.parse(await readFile(agyPath, "utf8")) as typeof agyAfterFirst;
     expect(codexAfterThird.hooks.Stop).toHaveLength(2);
     expect(codexAfterThird.hooks.Stop[1]?.hooks[0]?.command).toBe(
-      `node ${newBinPath} hook codex-stop`,
+      `${posixQuote(process.execPath)} ${posixQuote(newBinPath)} hook codex-stop`,
     );
     expect(agyAfterThird["rex-agents"].Stop).toHaveLength(1);
-    expect(agyAfterThird["rex-agents"].Stop[0]?.command).toBe(`node ${newBinPath} hook agy-stop`);
+    expect(agyAfterThird["rex-agents"].Stop[0]?.command).toBe(
+      `${posixQuote(process.execPath)} ${posixQuote(newBinPath)} hook agy-stop`,
+    );
   });
 
   it("formats setup guide with Claude, Codex, Antigravity, and Rex snippets", () => {

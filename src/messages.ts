@@ -69,6 +69,14 @@ export async function readAgentInbox(options: {
   return filtered;
 }
 
+export function defaultIdentity(): string {
+  return process.env.REX_AGENT_NAME?.trim() || "coordinator";
+}
+
+export function defaultSessionId(): string | null {
+  return process.env.REX_SESSION?.trim() || null;
+}
+
 export function formatMessages(messages: readonly AgentMessage[]): string {
   if (messages.length === 0) return "";
   return messages

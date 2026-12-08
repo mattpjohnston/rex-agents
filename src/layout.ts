@@ -371,32 +371,6 @@ export async function switchWorkerLayout(
   return { location: located, layout: "tab" };
 }
 
-export async function toggleWindowDrawer(
-  sessionId: string,
-  windowId: string,
-  host?: string | null,
-): Promise<{ action: "opened" | "minimized" | "none"; layerId?: string }> {
-  const view = await sessionView(sessionId, host);
-  const win = findWindowById(view, windowId);
-  const floating = win?.layers.filter((l) => l.kind === "floating" && l.blocks.length > 0) ?? [];
-  if (floating.length === 0) {
-    return { action: "none" };
-  }
-
-  const openLayer = floating.find((l) => l.state !== "minimized");
-  if (openLayer) {
-    await setLayerState(sessionId, openLayer.layerId, "minimized", false, host);
-    return { action: "minimized", layerId: openLayer.layerId };
-  }
-
-  const minimizedLayer = floating[0];
-  if (!minimizedLayer) {
-    return { action: "none" };
-  }
-  await setLayerState(sessionId, minimizedLayer.layerId, "normal", true, host);
-  return { action: "opened", layerId: minimizedLayer.layerId };
-}
-
 export async function closeWorkerPaneIfUnfocused(worker: WorkerRecord): Promise<{
   closed: boolean;
   reason: "closed" | "focused" | "keep_open" | "taken_over" | "no_pane";

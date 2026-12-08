@@ -3,9 +3,9 @@ import { EventEmitter } from "node:events";
 import { delimiter } from "node:path";
 import { createInterface } from "node:readline";
 import { Type } from "typebox";
-import { parseSchema, type RexLocation } from "./types.ts";
+import { isRecord, parseSchema, type RexLocation } from "./types.ts";
 
-export interface ProcessStatus {
+interface ProcessStatus {
   state: "live" | "exited" | "unknown";
   pid?: number;
   code?: number | null;
@@ -26,13 +26,13 @@ export interface BlockEvent {
   payload: unknown;
 }
 
-export interface SessionViewBlock {
+interface SessionViewBlock {
   blockId: string;
   label?: string;
   creatorName?: string;
 }
 
-export interface SessionViewLayer {
+interface SessionViewLayer {
   layerId: string;
   kind: string;
   state?: string;
@@ -71,10 +71,10 @@ const RexEventSchema = Type.Object({
 export const DRAWER_BOUNDS: readonly [number, number, number, number] = [0.54, 0.04, 0.44, 0.92];
 
 function asObject(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
+  if (!isRecord(value)) {
     throw new Error("Expected JSON object from Rex");
   }
-  return value as Record<string, unknown>;
+  return value;
 }
 
 function rexBin(): string {
@@ -92,7 +92,7 @@ function withHost(args: string[], host?: string | null): string[] {
   return clean ? ["-S", clean, ...args] : args;
 }
 
-export async function rexCommand(
+async function rexCommand(
   args: string[],
   host?: string | null,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
@@ -112,16 +112,13 @@ export async function rexCommand(
   });
 }
 
-export async function rexJson(
-  args: string[],
-  host?: string | null,
-): Promise<Record<string, unknown>> {
+async function rexJson(args: string[], host?: string | null): Promise<Record<string, unknown>> {
   const reply = await rexCommand(args, host);
   if (reply.code !== 0) throw new Error(`Rex exit ${reply.code}: ${reply.stderr.trim()}`);
   return asObject(JSON.parse(reply.stdout));
 }
 
-export async function rexApiCall(
+async function rexApiCall(
   method: string,
   payload: Record<string, unknown>,
   host?: string | null,
@@ -135,7 +132,7 @@ export async function listRexHosts(): Promise<RexHostInfo[]> {
   const out: RexHostInfo[] = [];
   for (const raw of reply.hosts) {
     const entry = asObject(raw);
-    const host = entry.host && typeof entry.host === "object" ? asObject(entry.host) : entry;
+    const host = isRecord(entry.host) ? entry.host : entry;
     const label = typeof host.label === "string" ? host.label : "";
     if (!label) continue;
     const id = typeof host.id === "string" ? host.id : label;
@@ -167,7 +164,7 @@ export async function ensureRemoteSession(
   return created.session_id;
 }
 
-export interface RexWhoami {
+interface RexWhoami {
   sessionId: string;
   windowId: string | null;
   blockId: string | null;
@@ -180,15 +177,13 @@ export async function requireLocalRex(): Promise<RexWhoami> {
   }
   const sessionId =
     (typeof who.session_id === "string" && who.session_id.length > 0 ? who.session_id : null) ??
-    process.env.REX_SESSION?.trim() ??
-    null;
+    (process.env.REX_SESSION?.trim() || null);
   if (!sessionId) {
     throw new Error("Not running inside a Rex session; start your agent inside Rex");
   }
   const blockId =
     (typeof who.block_id === "string" && who.block_id.length > 0 ? who.block_id : null) ??
-    process.env.REX_BLOCK?.trim() ??
-    null;
+    (process.env.REX_BLOCK?.trim() || null);
   let windowId =
     typeof who.window_id === "string" && who.window_id.length > 0 ? who.window_id : null;
   if (!windowId && blockId) {
@@ -656,7 +651,7 @@ export async function terminalWrite(location: RexLocation, data: string): Promis
   );
 }
 
-export async function inspectProcessAt(location: RexLocation): Promise<ProcessStatus> {
+async function inspectProcessAt(location: RexLocation): Promise<ProcessStatus> {
   try {
     const reply = await rexCommand(
       ["block", "call", "-s", location.sessionId, "-b", location.blockId, "process"],
@@ -664,12 +659,12 @@ export async function inspectProcessAt(location: RexLocation): Promise<ProcessSt
     );
     if (reply.code !== 0) return { state: "unknown" };
     const data = asObject(JSON.parse(reply.stdout));
-    if (data.last_exit && typeof data.last_exit === "object") {
-      const code = asObject(data.last_exit).exit_code;
+    if (isRecord(data.last_exit)) {
+      const code = data.last_exit.exit_code;
       return { state: "exited", code: typeof code === "number" ? code : null };
     }
-    if (data.child && typeof data.child === "object") {
-      const pid = asObject(data.child).pid;
+    if (isRecord(data.child)) {
+      const pid = data.child.pid;
       if (typeof pid === "number") return { state: "live", pid };
     }
     return { state: "unknown" };
@@ -729,7 +724,7 @@ export async function screenTail(location: RexLocation, lines = 25): Promise<str
   }
 }
 
-export function parseBlockEvent(raw: unknown): BlockEvent | null {
+function parseBlockEvent(raw: unknown): BlockEvent | null {
   try {
     const event = parseSchema(RexEventSchema, raw).payload;
     return {
@@ -758,16 +753,6 @@ export class RexEvents {
   watch(blockId: string): void {
     this.watched.add(blockId);
     this.start();
-  }
-
-  unwatch(blockId: string): void {
-    this.watched.delete(blockId);
-    if (this.watched.size === 0) {
-      clearTimeout(this.reconnect);
-      this.reconnect = undefined;
-      this.child?.kill();
-      this.child = undefined;
-    }
   }
 
   private start(): void {

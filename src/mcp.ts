@@ -2,20 +2,28 @@ import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { Type, type Static, type TSchema } from "typebox";
 import { Value } from "typebox/value";
-import { formatMessages, readAgentInbox, sendAgentMessage } from "./messages.ts";
-import type { RexHostInfo } from "./rex.ts";
+import {
+  defaultIdentity,
+  defaultSessionId,
+  formatMessages,
+  readAgentInbox,
+  sendAgentMessage,
+} from "./messages.ts";
+import { listRexHosts, type RexHostInfo } from "./rex.ts";
 import {
   cancelWorker,
   changeWorkerLayout,
   closeWorker,
   delegateWorker,
+  formatWorkerInspection,
+  formatWorkerList,
   inspectWorker,
-  listAvailableHosts,
   listSessionWorkers,
   sendToWorker,
   waitForWorkers,
   type DelegateInput,
   type TurnOutcomeReport,
+  type WorkerInspection,
 } from "./runtime.ts";
 import {
   AccessMode,
@@ -24,13 +32,13 @@ import {
   LayoutMode,
   WorkerLifecycle,
   errorText,
+  isRecord,
   type AgentMessage,
-  type TurnResult,
   type WorkerRecord,
 } from "./types.ts";
 
 export const MCP_DEFAULT_PROTOCOL_VERSION = "2025-03-26";
-export const MCP_SERVER_INFO = {
+const MCP_SERVER_INFO = {
   name: "rex-agents",
   version: "0.1.0",
 } as const;
@@ -43,9 +51,9 @@ export const JSON_RPC_ERRORS = {
   INTERNAL_ERROR: -32603,
 } as const;
 
-export type JsonRpcId = string | number | null;
+type JsonRpcId = string | number | null;
 
-export interface JsonRpcErrorObject {
+interface JsonRpcErrorObject {
   code: number;
   message: string;
   data?: unknown;
@@ -55,17 +63,17 @@ export type JsonRpcResponse =
   | { jsonrpc: "2.0"; id: JsonRpcId; result: unknown }
   | { jsonrpc: "2.0"; id: JsonRpcId; error: JsonRpcErrorObject };
 
-export interface McpToolContent {
+interface McpToolContent {
   type: "text";
   text: string;
 }
 
-export interface McpToolResult {
+interface McpToolResult {
   content: McpToolContent[];
   isError?: boolean;
 }
 
-export interface McpToolDefinition {
+interface McpToolDefinition {
   name: string;
   description: string;
   inputSchema: TSchema;
@@ -82,20 +90,12 @@ export interface McpDeps {
     queries: readonly string[],
     options?: { timeoutSeconds?: number },
   ) => Promise<TurnOutcomeReport[]>;
-  listAvailableHosts: () => Promise<RexHostInfo[]>;
+  listRexHosts: () => Promise<RexHostInfo[]>;
   listSessionWorkers: (options?: {
     sessionId?: string | null;
     includeTerminal?: boolean;
   }) => Promise<WorkerRecord[]>;
-  inspectWorker: (
-    query: string,
-    options?: { lines?: number },
-  ) => Promise<{
-    worker: WorkerRecord;
-    screenTail: string | null;
-    latestResult: TurnResult | null;
-    diffStat: string | null;
-  }>;
+  inspectWorker: (query: string, options?: { lines?: number }) => Promise<WorkerInspection>;
   cancelWorker: (query: string) => Promise<WorkerRecord>;
   closeWorker: (query: string) => Promise<WorkerRecord>;
   changeWorkerLayout: (
@@ -118,7 +118,7 @@ export interface McpDeps {
   formatMessages: (messages: readonly AgentMessage[]) => string;
 }
 
-export const RexDelegateSchema = Type.Object(
+const RexDelegateSchema = Type.Object(
   {
     agent: AgentKind,
     task: Type.String({ minLength: 1, description: "Initial task or prompt for the worker" }),
@@ -153,7 +153,7 @@ export const RexDelegateSchema = Type.Object(
   { additionalProperties: false },
 );
 
-export const RexWorkerSendSchema = Type.Object(
+const RexWorkerSendSchema = Type.Object(
   {
     worker: Type.String({ minLength: 1, description: "Worker ID, name, or Rex block ID" }),
     message: Type.String({ minLength: 1, description: "Follow-up prompt to send" }),
@@ -165,7 +165,7 @@ export const RexWorkerSendSchema = Type.Object(
   { additionalProperties: false },
 );
 
-export const RexWorkerControlSchema = Type.Object(
+const RexWorkerControlSchema = Type.Object(
   {
     operation: Type.Union([
       Type.Literal("list"),
@@ -187,7 +187,7 @@ export const RexWorkerControlSchema = Type.Object(
   { additionalProperties: false },
 );
 
-export const RexMessageSchema = Type.Object(
+const RexMessageSchema = Type.Object(
   {
     operation: Type.Union([Type.Literal("send"), Type.Literal("inbox")]),
     to: Type.Optional(Type.String({ minLength: 1 })),
@@ -199,7 +199,7 @@ export const RexMessageSchema = Type.Object(
   { additionalProperties: false },
 );
 
-export const MCP_TOOLS: readonly McpToolDefinition[] = [
+const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "rex_delegate",
     description:
@@ -231,10 +231,6 @@ class InvalidParamsError extends Error {
   }
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
 function isJsonRpcId(value: unknown): value is JsonRpcId {
   return value === null || typeof value === "string" || typeof value === "number";
 }
@@ -255,34 +251,6 @@ function textResult(text: string, isError = false): McpToolResult {
     : { content: [{ type: "text", text }] };
 }
 
-function defaultIdentity(): string {
-  return process.env.REX_AGENT_NAME?.trim() || "coordinator";
-}
-
-function defaultSessionId(): string | null {
-  return process.env.REX_SESSION?.trim() || null;
-}
-
-function formatWorkerList(workers: readonly WorkerRecord[]): string {
-  if (workers.length === 0) return "No workers found.";
-  return workers
-    .map((w) => {
-      const branch = w.worktree?.branch ?? w.continuedWorktree?.branch;
-      const parts = [
-        `${w.name} [${w.agent}]`,
-        `id=${w.id}`,
-        `status=${w.status}`,
-        `layout=${w.layout}`,
-        `lifecycle=${w.lifecycle}`,
-      ];
-      if (w.host) parts.push(`host=${w.host}`);
-      if (branch) parts.push(`branch=${branch}`);
-      if (w.waiting) parts.push(`waiting=${w.waiting.kind}`);
-      return parts.join(" · ");
-    })
-    .join("\n");
-}
-
 function formatHostList(hosts: readonly RexHostInfo[]): string {
   if (hosts.length === 0) return "No remote Rex hosts configured.";
   return hosts
@@ -293,53 +261,11 @@ function formatHostList(hosts: readonly RexHostInfo[]): string {
     .join("\n");
 }
 
-function formatInspection(data: {
-  worker: WorkerRecord;
-  screenTail: string | null;
-  latestResult: TurnResult | null;
-  diffStat: string | null;
-}): string {
-  const { worker, screenTail, latestResult, diffStat } = data;
-  const branch = worker.worktree?.branch ?? worker.continuedWorktree?.branch;
-  const lines = [
-    `Worker: ${worker.name} [${worker.agent}] (${worker.id})`,
-    `Status: ${worker.status} · layout=${worker.layout} · lifecycle=${worker.lifecycle} · turn=${worker.turnSeq}`,
-  ];
-  if (worker.host) lines.push(`Host: ${worker.host}`);
-  if (worker.cwd) lines.push(`CWD: ${worker.cwd}`);
-  if (branch) lines.push(`Branch: ${branch}`);
-  if (worker.rex) {
-    lines.push(
-      `Rex: session=${worker.rex.sessionId} block=${worker.rex.blockId}${worker.rex.windowId ? ` window=${worker.rex.windowId}` : ""}`,
-    );
-  }
-  if (worker.waiting) {
-    lines.push(`Waiting: ${worker.waiting.kind} — ${worker.waiting.title}`);
-  }
-  if (worker.diagnostic) {
-    lines.push(`Diagnostic: ${worker.diagnostic}`);
-  }
-  if (diffStat) {
-    lines.push("", "Diff stat:", diffStat);
-  }
-  if (latestResult) {
-    lines.push(
-      "",
-      `Latest turn #${latestResult.seq} (${latestResult.outcome}):`,
-      latestResult.assistantText || "(no assistant text)",
-    );
-  }
-  if (screenTail) {
-    lines.push("", "Screen tail:", screenTail);
-  }
-  return lines.join("\n");
-}
-
 const DEFAULT_DEPS: McpDeps = {
   delegateWorker,
   sendToWorker,
   waitForWorkers,
-  listAvailableHosts,
+  listRexHosts,
   listSessionWorkers,
   inspectWorker,
   cancelWorker,
@@ -359,9 +285,9 @@ async function callTool(name: string, rawArgs: unknown, deps: McpDeps): Promise<
       const input: DelegateInput = {
         agent: args.agent,
         task: args.task,
-        lifecycle: args.lifecycle ?? "ephemeral",
-        access: args.access ?? "write",
-        layout: args.layout ?? "drawer",
+        ...(args.lifecycle !== undefined ? { lifecycle: args.lifecycle } : {}),
+        ...(args.access !== undefined ? { access: args.access } : {}),
+        ...(args.layout !== undefined ? { layout: args.layout } : {}),
         ...(args.name !== undefined ? { name: args.name } : {}),
         ...(args.visible !== undefined ? { visible: args.visible } : {}),
         ...(args.worktree !== undefined ? { worktree: args.worktree } : {}),
@@ -418,7 +344,7 @@ async function callTool(name: string, rawArgs: unknown, deps: McpDeps): Promise<
             args.worker,
             args.lines !== undefined ? { lines: args.lines } : undefined,
           );
-          return textResult(formatInspection(inspected));
+          return textResult(formatWorkerInspection(inspected));
         }
         case "cancel": {
           if (!args.worker) {
@@ -450,11 +376,10 @@ async function callTool(name: string, rawArgs: unknown, deps: McpDeps): Promise<
           );
         }
         case "hosts": {
-          const hosts = await deps.listAvailableHosts();
+          const hosts = await deps.listRexHosts();
           return textResult(formatHostList(hosts));
         }
       }
-      break;
     }
 
     case "rex_message": {
@@ -486,13 +411,13 @@ async function callTool(name: string, rawArgs: unknown, deps: McpDeps): Promise<
   }
 }
 
-export function createMcpHandler(
+function createMcpHandler(
   overrides?: Partial<McpDeps>,
 ): (raw: unknown) => Promise<JsonRpcResponse | null> {
   const deps: McpDeps = { ...DEFAULT_DEPS, ...overrides };
 
   return async (raw: unknown): Promise<JsonRpcResponse | null> => {
-    if (!isObject(raw)) {
+    if (!isRecord(raw)) {
       return {
         jsonrpc: "2.0",
         id: null,
@@ -530,7 +455,7 @@ export function createMcpHandler(
     switch (method) {
       case "initialize": {
         const requested =
-          isObject(params) &&
+          isRecord(params) &&
           typeof params.protocolVersion === "string" &&
           params.protocolVersion.trim().length > 0
             ? params.protocolVersion.trim()
@@ -553,7 +478,7 @@ export function createMcpHandler(
         return { jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } };
 
       case "tools/call": {
-        if (!isObject(params) || typeof params.name !== "string" || params.name.length === 0) {
+        if (!isRecord(params) || typeof params.name !== "string" || params.name.length === 0) {
           return {
             jsonrpc: "2.0",
             id,
@@ -628,7 +553,7 @@ export async function runMcpServer(
       const response = await handle(parsed);
       if (response) writeResponse(response);
     } catch (error) {
-      const id = isObject(parsed) && isJsonRpcId(parsed.id) ? parsed.id : null;
+      const id = isRecord(parsed) && isJsonRpcId(parsed.id) ? parsed.id : null;
       writeResponse({
         jsonrpc: "2.0",
         id,

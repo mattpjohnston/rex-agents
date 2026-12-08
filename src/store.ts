@@ -20,6 +20,7 @@ import {
   AgentMessageSchema,
   ConfigSchema,
   DEFAULT_CONFIG,
+  isRecord,
   isTerminalStatus,
   parseSchema,
   TurnPointerSchema,
@@ -41,7 +42,7 @@ export function stateDir(): string {
   return xdg ? join(resolve(xdg), "rex-agents") : join(homedir(), ".local", "state", "rex-agents");
 }
 
-export function configPath(): string {
+function configPath(): string {
   const override = process.env.REX_AGENTS_CONFIG?.trim();
   if (override) return resolve(override);
   const xdg = process.env.XDG_CONFIG_HOME?.trim();
@@ -49,19 +50,19 @@ export function configPath(): string {
   return join(base, "config.json");
 }
 
-export function workersDir(): string {
+function workersDir(): string {
   return join(stateDir(), "workers");
 }
 
-export function messagesDir(): string {
+function messagesDir(): string {
   return join(stateDir(), "messages");
 }
 
-export function cursorsDir(): string {
+function cursorsDir(): string {
   return join(stateDir(), "cursors");
 }
 
-export function assertWorkerId(workerId: string): void {
+function assertWorkerId(workerId: string): void {
   if (!WORKER_ID_RE.test(workerId)) throw new Error(`Invalid worker ID: ${workerId}`);
 }
 
@@ -85,11 +86,8 @@ export async function ensurePrivateDir(dir: string): Promise<void> {
   await chmod(dir, 0o700).catch(() => undefined);
 }
 
-export async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
-  await ensurePrivateDir(dirname(filePath));
-  const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
-  await rename(tmp, filePath);
+async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
+  await atomicWriteText(filePath, `${JSON.stringify(data, null, 2)}\n`);
 }
 
 export async function atomicWriteText(filePath: string, text: string): Promise<void> {
@@ -110,18 +108,10 @@ async function readJsonOrNull(filePath: string): Promise<unknown> {
 }
 
 export async function readConfig(): Promise<Config> {
-  const raw = await readJsonOrNull(configPath()).catch(() => null);
+  const raw = await readJsonOrNull(configPath());
   if (!raw) return { ...DEFAULT_CONFIG };
   const parsed = parseSchema(ConfigSchema, raw);
-  return {
-    maxConcurrent: parsed.maxConcurrent ?? DEFAULT_CONFIG.maxConcurrent,
-    maxDepth: parsed.maxDepth ?? DEFAULT_CONFIG.maxDepth,
-    defaultLayout: parsed.defaultLayout ?? DEFAULT_CONFIG.defaultLayout,
-    startMinimized: parsed.startMinimized ?? DEFAULT_CONFIG.startMinimized,
-    keepOpen: parsed.keepOpen ?? DEFAULT_CONFIG.keepOpen,
-    keepWorkersForDays: parsed.keepWorkersForDays ?? DEFAULT_CONFIG.keepWorkersForDays,
-    autoNotifyParent: parsed.autoNotifyParent ?? DEFAULT_CONFIG.autoNotifyParent,
-  };
+  return { ...DEFAULT_CONFIG, ...parsed };
 }
 
 export async function writeWorker(record: WorkerRecord): Promise<void> {
@@ -254,12 +244,7 @@ function safeReaderFile(readerKey: string): string {
 
 export async function readInboxCursor(readerKey: string): Promise<number> {
   const raw = await readJsonOrNull(safeReaderFile(readerKey)).catch(() => null);
-  if (
-    raw &&
-    typeof raw === "object" &&
-    "lastTimestamp" in raw &&
-    typeof raw.lastTimestamp === "number"
-  ) {
+  if (isRecord(raw) && typeof raw.lastTimestamp === "number") {
     return raw.lastTimestamp;
   }
   return 0;

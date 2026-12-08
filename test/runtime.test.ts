@@ -1,16 +1,19 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   closeWorkerPaneIfUnfocused,
   openWorkerPane,
   switchWorkerLayout,
-  toggleWindowDrawer,
   workerPaneLabel,
 } from "../src/layout.ts";
+import { runMcpServer, type JsonRpcResponse } from "../src/mcp.ts";
 import { sendAgentMessage } from "../src/messages.ts";
+import { listRexHosts } from "../src/rex.ts";
 import {
   cancelWorker,
   changeWorkerLayout,
@@ -18,14 +21,13 @@ import {
   delegateWorker,
   findWorker,
   inspectWorker,
-  listAvailableHosts,
   listSessionWorkers,
   sanitizeName,
   sendToWorker,
   takeoverWorker,
   waitForWorkers,
 } from "../src/runtime.ts";
-import { listMessages, readWorker } from "../src/store.ts";
+import { listMessages, readTurnPointer, readWorker } from "../src/store.ts";
 
 function git(cwd: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -81,6 +83,8 @@ interface FakeRexState {
   remoteSessions?: Record<string, Array<{ session_id: string; label: string }>>;
   remoteMode?: "osc-done" | "exit" | "hang";
   remoteCapture?: string;
+  remoteProgramStatus?: Array<{ state: string; updated_at?: string; app?: string; msg?: string }>;
+  failWrite?: boolean;
   whoamiFail?: boolean;
 }
 
@@ -150,7 +154,7 @@ function spawnBlockCommand(s, blockId, node) {
     const child = spawn(cmd[0], cmd.slice(1), {
       cwd,
       detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: "ignore",
       env: {
         ...process.env,
         FAKE_REX_BLOCK_ID: blockId,
@@ -161,10 +165,6 @@ function spawnBlockCommand(s, blockId, node) {
     });
     pid = child.pid ?? null;
     child.unref();
-    // Run a tiny watcher? No, detached child writes its own exitFile or exits on its own.
-    // Close stdio pipes so fake rex exits immediately without waiting for child.
-    child.stdout?.destroy();
-    child.stderr?.destroy();
   } else if (cmd[0] === "sleep") {
     const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], {
       cwd,
@@ -266,7 +266,6 @@ if (args[0] === "events") {
       }
     }
   }
-  // Keep alive quietly until killed.
   setInterval(() => {}, 60_000);
   await new Promise(() => {});
 }
@@ -335,6 +334,10 @@ if (args[0] === "block" && args[1] === "call") {
     process.exit(0);
   }
   if (blockMethod === "write") {
+    if (s.failWrite) {
+      console.error("terminal write failed");
+      process.exit(1);
+    }
     const info = s.blocks[blockId];
     if (info) {
       info.writes.push(blockArg.data);
@@ -345,7 +348,8 @@ if (args[0] === "block" && args[1] === "call") {
     process.exit(0);
   }
   if (blockMethod === "program_status") {
-    console.log(JSON.stringify({ records: [] }));
+    const records = host && Array.isArray(s.remoteProgramStatus) ? s.remoteProgramStatus : [];
+    console.log(JSON.stringify({ records }));
     process.exit(0);
   }
 
@@ -559,7 +563,7 @@ import { join } from "node:path";
 
 const args = process.argv.slice(2);
 const stateDir = process.env.REX_AGENTS_STATE_DIR;
-const workerId = process.env.REX_AGENT_RUN_ID || process.env.REX_AGENT_WORKER_ID;
+const workerId = process.env.REX_AGENT_RUN_ID;
 const lifecycle = process.env.REX_AGENT_LIFECYCLE || "ephemeral";
 const mode = process.env.FAKE_AGENT_MODE || "result";
 const outFile = process.env.FAKE_REX_OUT_FILE;
@@ -567,7 +571,6 @@ const exitFile = process.env.FAKE_REX_EXIT_FILE;
 const stdinFile = process.env.FAKE_REX_STDIN_FILE;
 const queueLog = process.env.FAKE_AGENT_QUEUE_LOG;
 
-// Support codex native queue subcommand: fake-agent queue --thread <sid> --message <msg>
 if (args[0] === "queue") {
   if (queueLog) {
     writeFileSync(queueLog, JSON.stringify({ args }), "utf8");
@@ -576,7 +579,6 @@ if (args[0] === "queue") {
   const msgIdx = args.indexOf("--message");
   const threadId = threadIdx >= 0 ? args[threadIdx + 1] : null;
   const msg = msgIdx >= 0 ? args[msgIdx + 1] : "";
-  // Find matching worker in stateDir and write next turn result.
   const workersRoot = join(stateDir, "workers");
   if (existsSync(workersRoot)) {
     const { readdirSync } = await import("node:fs");
@@ -641,9 +643,10 @@ if (mode === "hang") {
   setInterval(() => {}, 1000);
 } else if (lifecycle === "persistent") {
   if (outFile) writeFileSync(outFile, "persistent ready\\n");
-  const prompt1 = readFileSync(join(stateDir, "workers", workerId, "turns", "1-prompt.md"), "utf8");
-  writeResult(1, "turn 1 handled: " + prompt1.trim());
-  let handledSeq = 1;
+  const initialPtr = JSON.parse(readFileSync(join(stateDir, "workers", workerId, "turn.json"), "utf8"));
+  const initialPrompt = readFileSync(initialPtr.promptFile, "utf8");
+  writeResult(initialPtr.seq, "turn " + initialPtr.seq + " handled: " + initialPrompt.trim());
+  let handledSeq = initialPtr.seq;
   setInterval(() => {
     try {
       const ptr = JSON.parse(readFileSync(join(stateDir, "workers", workerId, "turn.json"), "utf8"));
@@ -655,7 +658,7 @@ if (mode === "hang") {
         }
       }
     } catch {
-      // Wait for next poll.
+      void 0;
     }
   }, 50);
 } else {
@@ -776,7 +779,6 @@ describe("layout and runtime", () => {
   });
 
   afterEach(async () => {
-    // Clean up any lingering spawned test processes.
     try {
       const s = await readRexState();
       for (const [id, info] of Object.entries(s.blocks)) {
@@ -787,13 +789,13 @@ describe("layout and runtime", () => {
             try {
               process.kill(info.pid, "SIGKILL");
             } catch {
-              // ignore
+              void 0;
             }
           }
         }
       }
     } catch {
-      // ignore
+      void 0;
     }
 
     for (const [k, v] of Object.entries(savedEnv)) {
@@ -808,10 +810,6 @@ describe("layout and runtime", () => {
     expect(workerPaneLabel("reviewer", "claude", "done")).toBe("✓ reviewer [claude]");
     expect(workerPaneLabel("reviewer", "claude", "taken_over")).toBe("reviewer [claude]");
 
-    // No drawer yet -> toggle returns none.
-    expect(await toggleWindowDrawer("sess-main", "win-parent")).toEqual({ action: "none" });
-
-    // First drawer opens minimized in parent window.
     const d1 = await openWorkerPane({
       sessionId: "sess-main",
       parentWindowId: "win-parent",
@@ -826,13 +824,6 @@ describe("layout and runtime", () => {
     expect(d1.actualLayout).toBe("drawer");
     expect(d1.location.layerId).toBeTruthy();
 
-    // Toggle opens minimized drawer, then minimizes it again.
-    const opened = await toggleWindowDrawer("sess-main", "win-parent");
-    expect(opened.action).toBe("opened");
-    const minimized = await toggleWindowDrawer("sess-main", "win-parent");
-    expect(minimized.action).toBe("minimized");
-
-    // Second drawer in same parent window overflows cleanly to adjacent tab.
     const d2 = await openWorkerPane({
       sessionId: "sess-main",
       parentWindowId: "win-parent",
@@ -847,7 +838,6 @@ describe("layout and runtime", () => {
     expect(d2.actualLayout).toBe("tab");
     expect(d2.location.windowId).not.toBe("win-parent");
 
-    // Split on wide terminal: 1->2 horizontal, 2->3 vertical, 3+ -> adjacent tab.
     const sp1 = await openWorkerPane({
       sessionId: "sess-main",
       parentWindowId: "win-parent",
@@ -897,7 +887,6 @@ describe("layout and runtime", () => {
       "vertical",
     );
 
-    // Narrow terminal (<120 cols) falls back to tab on split request.
     rexState.terminalCols = 90;
     await writeRexState(rexState);
     const narrow = await openWorkerPane({
@@ -956,7 +945,6 @@ describe("layout and runtime", () => {
     expect(report.worker.worktree?.diffStat).toContain("worker-edit.txt");
     expect(report.worker.rex).not.toBeNull();
 
-    // Verify focused pane stays open and gets ✓ label when keepOpen is false.
     const focusedWorker = { ...report.worker, keepOpen: false };
     const s = await readRexState();
     const blockId = focusedWorker.rex?.blockId ?? "";
@@ -1007,7 +995,6 @@ describe("layout and runtime", () => {
     expect(turn1.worker.rex).not.toBeNull();
     expect(turn1.result?.assistantText).toContain("turn 1 handled: first question");
 
-    // Live layout switch: drawer -> split -> tab -> drawer while keeping same blockId.
     const origBlockId = turn1.worker.rex?.blockId;
     const asSplit = await changeWorkerLayout("pair", "split");
     expect(asSplit.layout).toBe("split");
@@ -1022,19 +1009,16 @@ describe("layout and runtime", () => {
     expect(asDrawer.layout).toBe("drawer");
     expect(asDrawer.location.blockId).toBe(origBlockId);
 
-    // Send Turn 2 via bracketed paste into live Rex block.
     const turn2 = await sendToWorker("pair", "second question");
     expect(turn2.worker.status).toBe("idle");
     expect(turn2.worker.turnSeq).toBe(2);
     expect(turn2.result?.assistantText).toContain("turn 2 handled:");
     expect(turn2.result?.assistantText).toContain("second question");
 
-    // Inspect returns screenTail and latestResult.
     const inspected = await inspectWorker("pair");
     expect(inspected.latestResult?.seq).toBe(2);
     expect(inspected.screenTail).toContain("persistent ready");
 
-    // Close terminates process, closes pane, and cleans unchanged worktree.
     const closed = await closeWorker("pair");
     expect(closed.status).toBe("completed");
     expect(closed.rex).toBeNull();
@@ -1067,7 +1051,6 @@ describe("layout and runtime", () => {
   });
 
   it("enforces depth, concurrency, and same-repo concurrent writer guards, plus cancel, wait timeout, and takeover", async () => {
-    // Depth guard.
     await writeFile(
       join(rootDir, "config.json"),
       JSON.stringify({ maxConcurrent: 2, maxDepth: 2 }),
@@ -1079,7 +1062,6 @@ describe("layout and runtime", () => {
     ).rejects.toThrow(/Max delegation depth/i);
     delete process.env.REX_AGENT_DEPTH;
 
-    // Launch a long-running write worker in repoDir (background).
     process.env.FAKE_AGENT_MODE = "hang";
     const bg1 = await delegateWorker({
       agent: "claude",
@@ -1090,7 +1072,6 @@ describe("layout and runtime", () => {
     });
     expect(bg1.worker.status).toBe("working");
 
-    // Same-repo concurrent writer guard blocks second non-worktree write worker.
     await expect(
       delegateWorker({
         agent: "claude",
@@ -1101,7 +1082,6 @@ describe("layout and runtime", () => {
       }),
     ).rejects.toThrow(/worktree: true/i);
 
-    // Read-only worker is allowed concurrently in same repo.
     const bg2 = await delegateWorker({
       agent: "claude",
       name: "reader-1",
@@ -1112,7 +1092,6 @@ describe("layout and runtime", () => {
     });
     expect(bg2.worker.status).toBe("working");
 
-    // Concurrency guard (maxConcurrent = 2) rejects 3rd active worker.
     await expect(
       delegateWorker({
         agent: "claude",
@@ -1124,12 +1103,10 @@ describe("layout and runtime", () => {
       }),
     ).rejects.toThrow(/Max concurrent workers/i);
 
-    // waitForWorkers times out cleanly without killing worker.
     const waited = await waitForWorkers(["writer-1"], { timeoutSeconds: 0.15 });
     expect(waited[0]?.worker.status).toBe("working");
     expect(waited[0]?.result).toBeNull();
 
-    // Takeover claims writer-1 and blocks cancel/close.
     const take1 = await takeoverWorker("writer-1");
     expect(take1.status).toBe("claimed");
     expect(take1.worker.status).toBe("taken_over");
@@ -1137,12 +1114,10 @@ describe("layout and runtime", () => {
     expect(take2.status).toBe("already");
     await expect(cancelWorker("writer-1")).rejects.toThrow(/taken over/i);
 
-    // Cancel reader-1 cleanly terminates it.
     const cancelled = await cancelWorker("reader-1");
     expect(cancelled.status).toBe("cancelled");
     expect(cancelled.rex).toBeNull();
 
-    // listSessionWorkers and helper checks.
     const all = await listSessionWorkers({ sessionId: "sess-main" });
     expect(all.length).toBe(2);
     const activeOnly = await listSessionWorkers({ sessionId: "sess-main", includeTerminal: false });
@@ -1167,7 +1142,7 @@ describe("layout and runtime", () => {
     s.remoteCapture = "Fedora build passed\nAll 42 tests green";
     await writeRexState(s);
 
-    const hosts = await listAvailableHosts();
+    const hosts = await listRexHosts();
     expect(hosts).toEqual([
       { id: "host-fedora", label: "Fedora", endpoints: ["ssh://fedora:22"] },
       { id: "host-gpu", label: "GPU", endpoints: ["tls://gpu:9443"] },
@@ -1277,5 +1252,139 @@ describe("layout and runtime", () => {
     const cancelled = await cancelWorker("fedora-hang");
     expect(cancelled.status).toBe("cancelled");
     expect(cancelled.rex).toBeNull();
+  });
+
+  it("honors config.defaultLayout through rex_delegate when layout is omitted", async () => {
+    await writeFile(join(rootDir, "config.json"), JSON.stringify({ defaultLayout: "tab" }), "utf8");
+
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const chunks: Buffer[] = [];
+    output.on("data", (chunk: Buffer | string) => {
+      chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    });
+
+    const done = runMcpServer(input, output);
+    input.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "rex_delegate",
+          arguments: { agent: "claude", name: "cfg-layout", task: "check layout", cwd: repoDir },
+        },
+      })}\n`,
+    );
+    input.end();
+    await done;
+
+    const resp = JSON.parse(Buffer.concat(chunks).toString("utf8").trim()) as JsonRpcResponse;
+    expect("result" in resp).toBe(true);
+    const workers = await listSessionWorkers({ sessionId: "sess-main" });
+    const created = workers.find((w) => w.name === "cfg-layout");
+    expect(created?.layout).toBe("tab");
+  });
+
+  it("settles fast remote turns from programStatus updatedAt without observing working first", async () => {
+    const s = await readRexState();
+    s.whoamiFail = true;
+    s.remoteMode = "hang";
+    s.remoteCapture = "instant remote answer";
+    s.remoteProgramStatus = [
+      { state: "done", updated_at: new Date(Date.now() + 60_000).toISOString() },
+    ];
+    await writeRexState(s);
+
+    const report = await delegateWorker({
+      agent: "claude",
+      name: "fedora-fast",
+      task: "quick remote turn",
+      host: "Fedora",
+      notifyParent: false,
+      timeoutSeconds: 1,
+    });
+
+    expect(report.worker.status).toBe("completed");
+    expect(report.result?.outcome).toBe("completed");
+    expect(report.result?.assistantText).toContain("instant remote answer");
+
+    const bg = await delegateWorker({
+      agent: "claude",
+      name: "fedora-fast-reconcile",
+      task: "quick reconcile",
+      host: "Fedora",
+      background: true,
+      notifyParent: false,
+    });
+    expect(bg.worker.status).toBe("working");
+    const reconciled = await listSessionWorkers();
+    expect(reconciled.find((w) => w.id === bg.worker.id)?.status).toBe("completed");
+  });
+
+  it("rolls back worker and turn pointer on live delivery failure and falls back cwd after worktree removal", async () => {
+    const turn1 = await delegateWorker({
+      agent: "claude",
+      name: "rollback-worker",
+      lifecycle: "persistent",
+      task: "first turn",
+      cwd: repoDir,
+      worktree: true,
+    });
+    expect(turn1.worker.status).toBe("idle");
+    expect(turn1.worker.turnSeq).toBe(1);
+
+    const s = await readRexState();
+    s.failWrite = true;
+    await writeRexState(s);
+
+    await expect(sendToWorker("rollback-worker", "broken send")).rejects.toThrow();
+
+    const afterFail = await readWorker(turn1.worker.id);
+    expect(afterFail.status).toBe("idle");
+    expect(afterFail.turnSeq).toBe(1);
+    const pointerAfterFail = await readTurnPointer(turn1.worker.id);
+    expect(pointerAfterFail?.seq).toBe(1);
+
+    s.failWrite = false;
+    await writeRexState(s);
+
+    const closed = await closeWorker("rollback-worker");
+    expect(closed.worktree?.removedAt).toBeTypeOf("number");
+
+    const relaunched = await sendToWorker("rollback-worker", "after worktree removal");
+    expect(relaunched.worker.status).toBe("idle");
+    expect(relaunched.worker.turnSeq).toBe(2);
+    expect(relaunched.worker.cwd).toBe(turn1.worker.repoRoot);
+    await closeWorker("rollback-worker");
+  });
+
+  it("does not leave empty worker dirs on failed worktree validation and prints clean CLI errors", async () => {
+    const nonGitDir = join(rootDir, "not-a-repo");
+    await mkdir(nonGitDir, { recursive: true });
+    await expect(
+      delegateWorker({
+        agent: "claude",
+        task: "needs git",
+        cwd: nonGitDir,
+        worktree: true,
+      }),
+    ).rejects.toThrow(/requires a git repository/i);
+
+    const workersEntries = await readdir(join(rootDir, "state", "workers")).catch(() => []);
+    expect(workersEntries).toEqual([]);
+
+    const binPath = fileURLToPath(new URL("../bin/rex-agents.mjs", import.meta.url));
+    const cliResult = await new Promise<{ code: number; stderr: string }>((resolvePromise) => {
+      execFile(process.execPath, [binPath, "inspect", "missing-worker-xyz"], (error, _out, err) => {
+        resolvePromise({
+          code: typeof error?.code === "number" ? error.code : 0,
+          stderr: err,
+        });
+      });
+    });
+    expect(cliResult.code).toBe(1);
+    expect(cliResult.stderr.trim()).toBe("Unknown worker: missing-worker-xyz");
+    expect(cliResult.stderr).not.toContain("at ");
   });
 });

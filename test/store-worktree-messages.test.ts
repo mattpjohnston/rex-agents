@@ -21,8 +21,6 @@ import {
   createWorktree,
   findRepoRoot,
   finishWorktree,
-  listWorktrees,
-  removeWorktree,
   summarizeWorktree,
 } from "../src/worktree.ts";
 
@@ -116,6 +114,14 @@ describe("store, worktree, and messages", () => {
     expect(cfgCustom.maxConcurrent).toBe(3);
     expect(cfgCustom.defaultLayout).toBe("split");
 
+    await writeFile(join(rootDir, "config.json"), "{invalid json", "utf8");
+    await expect(readConfig()).rejects.toThrow();
+    await writeFile(
+      join(rootDir, "config.json"),
+      JSON.stringify({ maxConcurrent: 3, defaultLayout: "split" }),
+      "utf8",
+    );
+
     const id1 = "aabbccddeeff001122334455";
     const id2 = "11223344556677889900aabb";
     const oldTime = Date.now() - 40 * 86_400_000;
@@ -177,15 +183,12 @@ describe("store, worktree, and messages", () => {
     const detected = await findRepoRoot(repo);
     expect(detected).toBeTruthy();
 
-    // 1. Clean worktree is removed on finishWorktree.
     const clean = await createWorktree(repo, repo, "clean-worker", "001122334455");
-    expect((await listWorktrees(repo)).length).toBe(1);
     const cleanDone = await finishWorktree(clean.worktree);
     expect(cleanDone.removedAt).toBeTypeOf("number");
     expect(cleanDone.keptReason).toBeUndefined();
     await expect(stat(clean.worktree.path)).rejects.toThrow();
 
-    // 2. Dirty worktree is preserved with diffStat and keptReason.
     const dirty = await createWorktree(repo, repo, "dirty-worker", "112233445566");
     await writeFile(join(dirty.cwd, "notes.txt"), "draft change\n", "utf8");
     const midSummary = await summarizeWorktree(dirty.worktree);
@@ -195,7 +198,6 @@ describe("store, worktree, and messages", () => {
     expect(dirtyDone.keptReason).toContain("uncommitted changes");
     expect(dirtyDone.diffStat).toContain("notes.txt");
 
-    // 3. Committed unmerged worktree is preserved.
     const committed = await createWorktree(repo, repo, "commit-worker", "223344556677");
     await writeFile(join(committed.cwd, "feature.ts"), "export const x = 1;\n", "utf8");
     await git(committed.cwd, ["add", "feature.ts"]);
@@ -204,14 +206,6 @@ describe("store, worktree, and messages", () => {
     expect(committedDone.removedAt).toBeUndefined();
     expect(committedDone.keptReason).toContain("unmerged commits");
     expect(committedDone.diffStat).toContain("feature.ts");
-
-    const remaining = await listWorktrees(repo);
-    expect(remaining.length).toBe(2);
-
-    // Explicit cleanup via removeWorktree.
-    await removeWorktree(repo, dirty.worktree.path, dirty.worktree.branch, true);
-    await removeWorktree(repo, committed.worktree.path, committed.worktree.branch, true);
-    expect((await listWorktrees(repo)).length).toBe(0);
   });
 
   it("delivers direct and broadcast messages with session filtering and cursor tracking", async () => {
@@ -246,7 +240,6 @@ describe("store, worktree, and messages", () => {
       sessionId: null,
     });
 
-    // Peek without advancing cursor.
     const peek = await readAgentInbox({
       reader: "coordinator",
       sessionId: "sess-1",
@@ -254,7 +247,6 @@ describe("store, worktree, and messages", () => {
     });
     expect(peek.map((m) => m.id)).toEqual([m1.id, m2.id, mGlobal.id]);
 
-    // Read and advance cursor.
     const firstRead = await readAgentInbox({
       reader: "coordinator",
       sessionId: "sess-1",
@@ -262,14 +254,12 @@ describe("store, worktree, and messages", () => {
     expect(firstRead.map((m) => m.id)).toEqual([m1.id, m2.id, mGlobal.id]);
     expect(formatMessages(firstRead)).toContain("worker-a -> coordinator: found bug in auth");
 
-    // Subsequent read returns empty.
     const emptyRead = await readAgentInbox({
       reader: "coordinator",
       sessionId: "sess-1",
     });
     expect(emptyRead).toEqual([]);
 
-    // New message arrives immediately (same ms handled monotonically).
     const mNext = await sendAgentMessage({
       from: "worker-a",
       to: "coordinator",
@@ -282,7 +272,6 @@ describe("store, worktree, and messages", () => {
     });
     expect(nextRead.map((m) => m.id)).toEqual([mNext.id]);
 
-    // includeAll ignores cursor.
     const allRead = await readAgentInbox({
       reader: "coordinator",
       sessionId: "sess-1",

@@ -23,12 +23,12 @@ export interface AdapterLaunchOptions {
   remote?: boolean;
 }
 
-export interface AdapterLaunchSpec {
+interface AdapterLaunchSpec {
   argv: string[];
   env: Record<string, string>;
 }
 
-export interface AgentAdapter {
+interface AgentAdapter {
   readonly kind: AgentKind;
   readonly defaultBin: string;
   readonly envBinKey: string;
@@ -60,7 +60,7 @@ function canPassInlinePrompt(prompt: string, disallowPrefixes: readonly string[]
 }
 
 function buildWorkerEnv(options: AdapterLaunchOptions): Record<string, string> {
-  return {
+  const env: Record<string, string> = {
     REX_AGENT_RUN_ID: options.workerId,
     REX_AGENT_NAME: options.name,
     REX_AGENT_KIND: options.agent,
@@ -68,6 +68,11 @@ function buildWorkerEnv(options: AdapterLaunchOptions): Record<string, string> {
     REX_AGENT_DEPTH: String(options.depth),
     REX_AGENTS_STATE_DIR: stateDir(),
   };
+  for (const key of ["REX_AGENTS_CONFIG", "REX_AGENTS_REX", "REX_AGENTS_BIN"] as const) {
+    const val = process.env[key];
+    if (val) env[key] = val;
+  }
+  return env;
 }
 
 function wrapWithEnv(options: AdapterLaunchOptions, cliArgs: string[]): AdapterLaunchSpec {
@@ -349,10 +354,4 @@ export async function buildAdapterLaunch(
   const configuredBin = process.env[adapter.envBinKey]?.trim();
   const binPath = await findExecutable(configuredBin || adapter.defaultBin);
   return adapter.buildLaunch(options, binPath);
-}
-
-export function buildRemoteAdapterLaunch(
-  options: AdapterLaunchOptions,
-): Promise<AdapterLaunchSpec> {
-  return buildAdapterLaunch({ ...options, remote: true });
 }

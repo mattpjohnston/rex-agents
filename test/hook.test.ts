@@ -236,7 +236,6 @@ describe("handleStopHook", () => {
       transcriptPath: transcript,
     });
 
-    // Next turn with empty last_assistant_message falls back to transcript_path.
     await writeTurnPointer(WORKER_ID, {
       seq: 4,
       startedAt: Date.now(),
@@ -560,7 +559,6 @@ describe("pi-reporter extension", () => {
       transcriptPath: "/tmp/pi-sess-99.jsonl",
     });
 
-    // session_shutdown after settled must not overwrite the completed result.
     await mock.emitShutdown({ type: "session_shutdown", reason: "quit" }, ctx);
     expect((await readTurnResult(WORKER_ID, 2))?.outcome).toBe("completed");
 
@@ -597,7 +595,6 @@ describe("pi-reporter extension", () => {
     expect(shutdown).not.toHaveBeenCalled();
     expect((await readTurnResult(WORKER_ID, 1))?.assistantText).toBe("Turn 1 ok");
 
-    // Advance to turn 2 and simulate abrupt quit before settling.
     await writeTurnPointer(WORKER_ID, {
       seq: 2,
       startedAt: Date.now(),

@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
-import { realpath, stat } from "node:fs/promises";
+import { realpath, rm, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ADAPTERS, buildAdapterLaunch, findExecutable } from "./adapters.ts";
@@ -12,12 +12,11 @@ import {
   switchWorkerLayout,
   workerPaneLabel,
 } from "./layout.ts";
-import { formatMessages, readAgentInbox } from "./messages.ts";
+import { defaultIdentity, defaultSessionId, formatMessages, readAgentInbox } from "./messages.ts";
 import {
   closeBlock,
   ensureRemoteSession,
   focusBlock,
-  listRexHosts,
   observeProcess,
   programStatus,
   requireLocalRex,
@@ -27,15 +26,16 @@ import {
   terminalWrite,
   type BlockEvent,
   type ProgramStatusRecord,
-  type RexHostInfo,
 } from "./rex.ts";
 import {
   atomicWriteText,
+  cleanupOldWorkers,
   ensurePrivateDir,
   isTakenOver,
   listWorkers,
   markTakenOver,
   readConfig,
+  readTurnPointer,
   readTurnResult,
   readWorker,
   workerPaths,
@@ -45,12 +45,14 @@ import {
 } from "./store.ts";
 import {
   errorText,
+  isRecord,
   isTerminalStatus,
   type AccessMode,
   type AgentKind,
   type AgentMessage,
   type EffortLevel,
   type LayoutMode,
+  type RexLocation,
   type TurnResult,
   type WaitingInfo,
   type WorkerLifecycle,
@@ -80,15 +82,18 @@ export interface DelegateInput {
   notifyParent?: boolean;
 }
 
-export async function listAvailableHosts(): Promise<RexHostInfo[]> {
-  return listRexHosts();
-}
-
 export interface TurnOutcomeReport {
   worker: WorkerRecord;
   result: TurnResult | null;
   inbox: AgentMessage[];
   formatted: string;
+}
+
+export interface WorkerInspection {
+  worker: WorkerRecord;
+  screenTail: string | null;
+  latestResult: TurnResult | null;
+  diffStat: string | null;
 }
 
 const ACTIVE_SLOT_STATUSES: ReadonlySet<WorkerStatus> = new Set(["starting", "working", "waiting"]);
@@ -97,10 +102,6 @@ function defaultRexAgentsBin(): string {
   const override = process.env.REX_AGENTS_BIN?.trim();
   if (override) return override;
   return fileURLToPath(new URL("../bin/rex-agents.mjs", import.meta.url));
-}
-
-function currentReaderName(): string {
-  return process.env.REX_AGENT_NAME?.trim() || "coordinator";
 }
 
 function detectParentAgent(): {
@@ -135,58 +136,18 @@ function execCommand(command: string, args: string[], cwd?: string): Promise<str
   });
 }
 
-function extraWorkerEnv(workerId: string, name: string, depth: number): Record<string, string> {
-  const env: Record<string, string> = {
-    REX_AGENT_WORKER_ID: workerId,
-    REX_AGENT_RUN_ID: workerId,
-    REX_AGENT_NAME: name,
-    REX_AGENT_DEPTH: String(depth),
-  };
-  for (const key of [
-    "REX_AGENTS_STATE_DIR",
-    "REX_AGENTS_CONFIG",
-    "REX_AGENTS_REX",
-    "REX_AGENTS_BIN",
-  ]) {
-    const val = process.env[key];
-    if (val) env[key] = val;
-  }
-  return env;
-}
-
-function wrapCommandWithEnv(
-  argv: string[],
-  extraEnv: Record<string, string>,
-  existingEnv: Record<string, string>,
-): string[] {
-  const additions: string[] = [];
-  for (const [k, v] of Object.entries(extraEnv)) {
-    if (!(k in existingEnv)) additions.push(`${k}=${v}`);
-  }
-  if (additions.length === 0) return argv;
-  if (argv[0] === "/usr/bin/env") {
-    return ["/usr/bin/env", ...additions, ...argv.slice(1)];
-  }
-  return ["/usr/bin/env", ...additions, ...argv];
+function cleanSlug(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
 }
 
 export function sanitizeName(raw: string | undefined, fallback: string): string {
-  const clean = (raw ?? "")
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/-{2,}/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 40);
-  if (clean) return clean;
-  const cleanFallback = fallback
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/-{2,}/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 40);
-  return cleanFallback || "worker";
+  return cleanSlug(raw ?? "") || cleanSlug(fallback) || "worker";
 }
 
 function rankWorkers(candidates: readonly WorkerRecord[]): WorkerRecord | null {
@@ -223,7 +184,64 @@ export function findWorker(workers: readonly WorkerRecord[], query: string): Wor
   return rankWorkers(workers.filter((w) => w.name.toLowerCase().startsWith(lower)));
 }
 
-export function formatWorkerReport(
+export function formatWorkerList(workers: readonly WorkerRecord[]): string {
+  if (workers.length === 0) return "No workers found.";
+  return workers
+    .map((w) => {
+      const branch = w.worktree?.branch ?? w.continuedWorktree?.branch;
+      const parts = [
+        `${w.name} [${w.agent}]`,
+        `id=${w.id}`,
+        `status=${w.status}`,
+        `layout=${w.layout}`,
+        `lifecycle=${w.lifecycle}`,
+      ];
+      if (w.host) parts.push(`host=${w.host}`);
+      if (branch) parts.push(`branch=${branch}`);
+      if (w.waiting) parts.push(`waiting=${w.waiting.kind}`);
+      return parts.join(" · ");
+    })
+    .join("\n");
+}
+
+export function formatWorkerInspection(data: WorkerInspection): string {
+  const { worker, screenTail: tail, latestResult, diffStat } = data;
+  const branch = worker.worktree?.branch ?? worker.continuedWorktree?.branch;
+  const lines = [
+    `Worker: ${worker.name} [${worker.agent}] (${worker.id})`,
+    `Status: ${worker.status} · layout=${worker.layout} · lifecycle=${worker.lifecycle} · turn=${worker.turnSeq}`,
+  ];
+  if (worker.host) lines.push(`Host: ${worker.host}`);
+  if (worker.cwd) lines.push(`CWD: ${worker.cwd}`);
+  if (branch) lines.push(`Branch: ${branch}`);
+  if (worker.rex) {
+    lines.push(
+      `Rex: session=${worker.rex.sessionId} block=${worker.rex.blockId}${worker.rex.windowId ? ` window=${worker.rex.windowId}` : ""}`,
+    );
+  }
+  if (worker.waiting) {
+    lines.push(`Waiting: ${worker.waiting.kind} — ${worker.waiting.title}`);
+  }
+  if (worker.diagnostic) {
+    lines.push(`Diagnostic: ${worker.diagnostic}`);
+  }
+  if (diffStat) {
+    lines.push("", "Diff stat:", diffStat);
+  }
+  if (latestResult) {
+    lines.push(
+      "",
+      `Latest turn #${latestResult.seq} (${latestResult.outcome}):`,
+      latestResult.assistantText || "(no assistant text)",
+    );
+  }
+  if (tail) {
+    lines.push("", "Screen tail:", tail);
+  }
+  return lines.join("\n");
+}
+
+function formatWorkerReport(
   worker: WorkerRecord,
   result?: TurnResult | null,
   inbox?: readonly AgentMessage[],
@@ -277,26 +295,70 @@ export function formatWorkerReport(
 }
 
 function extractEventStates(payload: unknown): string[] {
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return [];
-  const obj = payload as Record<string, unknown>;
+  if (!isRecord(payload)) return [];
   const states: string[] = [];
-  if (typeof obj.state === "string") states.push(obj.state.toLowerCase());
+  if (typeof payload.state === "string") states.push(payload.state.toLowerCase());
   for (const nestedKey of ["record", "status"]) {
-    const nested = obj[nestedKey];
-    if (nested && typeof nested === "object" && !Array.isArray(nested)) {
-      const state = (nested as Record<string, unknown>).state;
-      if (typeof state === "string") states.push(state.toLowerCase());
+    const nested = payload[nestedKey];
+    if (isRecord(nested) && typeof nested.state === "string") {
+      states.push(nested.state.toLowerCase());
     }
   }
-  if (Array.isArray(obj.records)) {
-    for (const item of obj.records) {
-      if (item && typeof item === "object" && !Array.isArray(item)) {
-        const state = (item as Record<string, unknown>).state;
-        if (typeof state === "string") states.push(state.toLowerCase());
+  if (Array.isArray(payload.records)) {
+    for (const item of payload.records) {
+      if (isRecord(item) && typeof item.state === "string") {
+        states.push(item.state.toLowerCase());
       }
     }
   }
   return states;
+}
+
+function isRemoteTurnDone(
+  records: readonly ProgramStatusRecord[],
+  turnStartedAt: number,
+  sawWorking: boolean,
+): boolean {
+  let workingSeen = sawWorking;
+  for (const rec of records) {
+    const state = rec.state.toLowerCase();
+    if (state === "working") {
+      workingSeen = true;
+    } else if (state === "done" || state === "idle") {
+      if (workingSeen) return true;
+      if (rec.updatedAt) {
+        const ts = Date.parse(rec.updatedAt);
+        if (Number.isFinite(ts) && ts >= turnStartedAt) return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function settleRemoteTurn(
+  worker: WorkerRecord,
+  location: RexLocation,
+  seq: number,
+): Promise<{ worker: WorkerRecord; result: TurnResult }> {
+  const tail = await screenTail(location, 40);
+  const synthetic: TurnResult = {
+    version: 1,
+    workerId: worker.id,
+    seq,
+    outcome: "completed",
+    assistantText: tail ?? "",
+    reason: null,
+    sessionId: worker.sessionId,
+    transcriptPath: null,
+    finishedAt: Date.now(),
+  };
+  const written = await writeTurnResultOnce(synthetic);
+  if (written) {
+    await notifyParentCompletion(worker, synthetic);
+  }
+  const saved = (await readTurnResult(worker.id, seq)) ?? synthetic;
+  const finalized = await finalizeTurn({ ...worker, rex: location }, saved);
+  return { worker: finalized, result: saved };
 }
 
 function extractWaitingInfo(records: readonly ProgramStatusRecord[]): WaitingInfo | null {
@@ -466,12 +528,23 @@ async function reconcileWorker(worker: WorkerRecord): Promise<WorkerRecord> {
       const cleanExit =
         obs.process.code === 0 || (current.lifecycle === "persistent" && current.status === "idle");
       if (current.lifecycle === "persistent" && current.status === "idle") {
-        const ended: WorkerRecord = {
+        const preClose: WorkerRecord = {
           ...current,
-          rex: null,
+          rex: obs.location,
           status: "completed",
           waiting: null,
           finishedAt: now,
+          updatedAt: now,
+        };
+        const paneClose = obs.location
+          ? await closeWorkerPaneIfUnfocused(preClose).catch(() => ({
+              closed: false,
+              reason: "no_pane" as const,
+            }))
+          : { closed: true, reason: "no_pane" as const };
+        const ended: WorkerRecord = {
+          ...preClose,
+          rex: paneClose.closed ? null : preClose.rex,
           updatedAt: Date.now(),
         };
         await writeWorker(ended);
@@ -495,11 +568,22 @@ async function reconcileWorker(worker: WorkerRecord): Promise<WorkerRecord> {
       const saved = (await readTurnResult(current.id, current.turnSeq)) ?? remoteResult;
       const finalized = await finalizeTurn({ ...current, rex: obs.location }, saved);
       if (finalized.lifecycle === "persistent") {
-        const ended: WorkerRecord = {
+        const preClose: WorkerRecord = {
           ...finalized,
           status: cleanExit ? "completed" : "failed",
-          rex: null,
+          rex: obs.location,
           finishedAt: now,
+          updatedAt: now,
+        };
+        const paneClose = obs.location
+          ? await closeWorkerPaneIfUnfocused(preClose).catch(() => ({
+              closed: false,
+              reason: "no_pane" as const,
+            }))
+          : { closed: true, reason: "no_pane" as const };
+        const ended: WorkerRecord = {
+          ...preClose,
+          rex: paneClose.closed ? null : preClose.rex,
           updatedAt: Date.now(),
         };
         await writeWorker(ended);
@@ -552,6 +636,13 @@ async function reconcileWorker(worker: WorkerRecord): Promise<WorkerRecord> {
 
   if (obs.process.state === "live" && obs.location && ACTIVE_SLOT_STATUSES.has(current.status)) {
     const records = await programStatus(obs.location);
+    if (current.host || current.rex?.host) {
+      const turnStartedAt = (await readTurnPointer(current.id))?.startedAt ?? current.updatedAt;
+      if (isRemoteTurnDone(records, turnStartedAt, false)) {
+        const settled = await settleRemoteTurn(current, obs.location, current.turnSeq);
+        return settled.worker;
+      }
+    }
     const waiting = extractWaitingInfo(records);
     if (waiting && current.status !== "waiting") {
       current = {
@@ -577,16 +668,6 @@ async function reconcileWorker(worker: WorkerRecord): Promise<WorkerRecord> {
   }
 
   return current;
-}
-
-async function readOwnPgid(): Promise<number | null> {
-  try {
-    const out = await execCommand("ps", ["-o", "pgid=", "-p", String(process.pid)]);
-    const parsed = Number.parseInt(out.trim(), 10);
-    return Number.isFinite(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
 }
 
 async function readPgid(pid: number): Promise<number | null> {
@@ -625,7 +706,7 @@ async function terminateWorkerProcess(worker: WorkerRecord): Promise<void> {
   const pid = obs.process.pid;
   if (pid === process.pid) return;
 
-  const [ownPgid, targetPgid] = await Promise.all([readOwnPgid(), readPgid(pid)]);
+  const [ownPgid, targetPgid] = await Promise.all([readPgid(process.pid), readPgid(pid)]);
   const canKillGroup = targetPgid !== null && targetPgid > 1 && targetPgid !== ownPgid;
 
   const sendSignal = (signal: NodeJS.Signals) => {
@@ -687,34 +768,19 @@ async function waitForWorkerTurn(
       if (!remoteDone) {
         const records = await programStatus(reconciled.rex);
         for (const rec of records) {
-          const state = rec.state.toLowerCase();
-          if (state === "working") {
+          if (rec.state.toLowerCase() === "working") {
             sawWorking = true;
-          } else if (sawWorking && (state === "done" || state === "idle")) {
-            remoteDone = true;
           }
+        }
+        const turnStartedAt =
+          (await readTurnPointer(reconciled.id))?.startedAt ?? reconciled.updatedAt;
+        if (isRemoteTurnDone(records, turnStartedAt, sawWorking)) {
+          remoteDone = true;
         }
       }
       if (remoteDone) {
-        const tail = await screenTail(reconciled.rex, 40);
-        const synthetic: TurnResult = {
-          version: 1,
-          workerId: reconciled.id,
-          seq: targetSeq,
-          outcome: "completed",
-          assistantText: tail ?? "",
-          reason: null,
-          sessionId: reconciled.sessionId,
-          transcriptPath: null,
-          finishedAt: Date.now(),
-        };
-        const written = await writeTurnResultOnce(synthetic);
-        if (written) {
-          await notifyParentCompletion(reconciled, synthetic);
-        }
-        const saved = (await readTurnResult(reconciled.id, targetSeq)) ?? synthetic;
-        const finalized = await finalizeTurn(reconciled, saved);
-        return { done: true, worker: finalized, result: saved };
+        const settled = await settleRemoteTurn(reconciled, reconciled.rex, targetSeq);
+        return { done: true, worker: settled.worker, result: settled.result };
       }
     }
     return {
@@ -838,7 +904,7 @@ async function buildReport(
   result: TurnResult | null,
 ): Promise<TurnOutcomeReport> {
   const inbox = await readAgentInbox({
-    reader: currentReaderName(),
+    reader: defaultIdentity(),
     sessionId: worker.parentSessionId,
   }).catch(() => []);
   return {
@@ -854,6 +920,7 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
   if (!task) throw new Error("Delegated task must not be empty");
 
   const config = await readConfig();
+  void cleanupOldWorkers().catch(() => undefined);
   const rawDepth = Number(process.env.REX_AGENT_DEPTH ?? "0");
   const currentDepth = Number.isFinite(rawDepth) && rawDepth >= 0 ? Math.floor(rawDepth) : 0;
   const depth = currentDepth + 1;
@@ -874,7 +941,7 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
   let parentBlockId: string | null;
   if (host) {
     targetSessionId = await ensureRemoteSession(host);
-    parentSessionId = process.env.REX_SESSION?.trim() || null;
+    parentSessionId = defaultSessionId();
     parentWindowId = null;
     parentBlockId = null;
   } else {
@@ -949,9 +1016,6 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
 
   const id = randomBytes(12).toString("hex");
   const name = sanitizeName(input.name, `${input.agent}-${id.slice(0, 6)}`);
-  const paths = workerPaths(id);
-  await ensurePrivateDir(paths.turnsDir);
-  await ensurePrivateDir(paths.sessionDir);
 
   let effectiveCwd = requestedCwd;
   let worktreeInfo: WorktreeInfo | undefined;
@@ -964,14 +1028,17 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
     effectiveCwd = created.cwd;
   }
 
+  const paths = workerPaths(id);
+  await ensurePrivateDir(paths.turnsDir);
+  await ensurePrivateDir(paths.sessionDir);
+
   const now = Date.now();
   const promptFile = paths.turnPrompt(1);
   await atomicWriteText(promptFile, task);
   await writeTurnPointer(id, { seq: 1, startedAt: now, promptFile });
 
-  const parentWorkerId =
-    process.env.REX_AGENT_RUN_ID?.trim() || process.env.REX_AGENT_WORKER_ID?.trim() || null;
-  const parentName = currentReaderName();
+  const parentWorkerId = process.env.REX_AGENT_RUN_ID?.trim() || null;
+  const parentName = defaultIdentity();
   const { parentAgent, parentThreadId } = detectParentAgent();
   const notifyParent = input.notifyParent ?? config.autoNotifyParent;
 
@@ -1034,9 +1101,6 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
       rexAgentsBin: defaultRexAgentsBin(),
       remote: Boolean(host),
     });
-    const argv = host
-      ? spec.argv
-      : wrapCommandWithEnv(spec.argv, extraWorkerEnv(id, name, depth), spec.env);
     const { location, actualLayout } = await openWorkerPane({
       sessionId: targetSessionId,
       parentWindowId,
@@ -1046,7 +1110,7 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
       keepOpen,
       label: workerPaneLabel(name, input.agent, "working"),
       cwd: effectiveCwd,
-      argv,
+      argv: spec.argv,
       host,
     });
     launched = {
@@ -1112,12 +1176,22 @@ export async function sendToWorker(
     );
   }
 
+  const previousPointer = await readTurnPointer(worker.id);
   const nextSeq = worker.turnSeq + 1;
   const paths = workerPaths(worker.id);
   const promptFile = paths.turnPrompt(nextSeq);
   const now = Date.now();
   await atomicWriteText(promptFile, body);
   await writeTurnPointer(worker.id, { seq: nextSeq, startedAt: now, promptFile });
+
+  const rollback = async () => {
+    if (previousPointer) {
+      await writeTurnPointer(worker.id, previousPointer).catch(() => undefined);
+    } else {
+      await rm(paths.turnPointer, { force: true }).catch(() => undefined);
+    }
+    await writeWorker(worker).catch(() => undefined);
+  };
 
   const obs = worker.rex
     ? await observeProcess(worker.rex)
@@ -1136,66 +1210,69 @@ export async function sendToWorker(
 
   const host = worker.host?.trim() || worker.rex?.host?.trim() || null;
 
-  if (obs.location && obs.process.state === "live") {
-    await writeWorker(updated);
-    const adapter = ADAPTERS[worker.agent];
-    if (!host && adapter.supportsNativeQueue && adapter.buildQueueArgv && worker.sessionId) {
-      const binName = process.env[adapter.envBinKey]?.trim() || adapter.defaultBin;
-      const binPath = await findExecutable(binName);
-      const queueArgv = adapter.buildQueueArgv(worker.sessionId, body, binPath);
-      const [cmd, ...args] = queueArgv;
-      if (!cmd) throw new Error(`Adapter ${worker.agent} returned empty queue argv`);
-      await execCommand(cmd, args, worker.cwd);
+  try {
+    if (obs.location && obs.process.state === "live") {
+      await writeWorker(updated);
+      const adapter = ADAPTERS[worker.agent];
+      if (!host && adapter.supportsNativeQueue && adapter.buildQueueArgv && worker.sessionId) {
+        const binName = process.env[adapter.envBinKey]?.trim() || adapter.defaultBin;
+        const binPath = await findExecutable(binName);
+        const queueArgv = adapter.buildQueueArgv(worker.sessionId, body, binPath);
+        const [cmd, ...args] = queueArgv;
+        if (!cmd) throw new Error(`Adapter ${worker.agent} returned empty queue argv`);
+        await execCommand(cmd, args, worker.cwd);
+      } else {
+        await terminalWrite(obs.location, `\x1b[200~${body}\x1b[201~\r`);
+      }
     } else {
-      await terminalWrite(obs.location, `\x1b[200~${body}\x1b[201~\r`);
+      const relaunchCwd =
+        !host && worker.worktree?.removedAt
+          ? (worker.repoRoot ?? worker.worktree.repository)
+          : worker.cwd;
+      const sessionId = host
+        ? (worker.rex?.sessionId ?? (await ensureRemoteSession(host)))
+        : (worker.parentSessionId ?? (await requireLocalRex()).sessionId);
+      const spec = await buildAdapterLaunch({
+        workerId: worker.id,
+        name: worker.name,
+        agent: worker.agent,
+        lifecycle: worker.lifecycle,
+        access: worker.access,
+        prompt: body,
+        promptFile,
+        cwd: relaunchCwd,
+        sessionDir: paths.sessionDir,
+        depth: worker.depth,
+        model: worker.model,
+        effort: worker.effort,
+        continueSessionId: worker.sessionId,
+        rexAgentsBin: defaultRexAgentsBin(),
+        remote: Boolean(host),
+      });
+      const { location, actualLayout } = await openWorkerPane({
+        sessionId,
+        parentWindowId: host ? null : worker.parentWindowId,
+        parentBlockId: host ? null : worker.parentBlockId,
+        layout: worker.layout,
+        startMinimized: worker.startMinimized,
+        keepOpen: worker.keepOpen,
+        label: workerPaneLabel(worker.name, worker.agent, "working"),
+        cwd: relaunchCwd,
+        argv: spec.argv,
+        host,
+      });
+      updated = {
+        ...updated,
+        cwd: relaunchCwd,
+        rex: location,
+        layout: actualLayout,
+        updatedAt: Date.now(),
+      };
+      await writeWorker(updated);
     }
-  } else {
-    const sessionId = host
-      ? (worker.rex?.sessionId ?? (await ensureRemoteSession(host)))
-      : (worker.parentSessionId ?? (await requireLocalRex()).sessionId);
-    const spec = await buildAdapterLaunch({
-      workerId: worker.id,
-      name: worker.name,
-      agent: worker.agent,
-      lifecycle: worker.lifecycle,
-      access: worker.access,
-      prompt: body,
-      promptFile,
-      cwd: worker.cwd,
-      sessionDir: paths.sessionDir,
-      depth: worker.depth,
-      model: worker.model,
-      effort: worker.effort,
-      continueSessionId: worker.sessionId,
-      rexAgentsBin: defaultRexAgentsBin(),
-      remote: Boolean(host),
-    });
-    const argv = host
-      ? spec.argv
-      : wrapCommandWithEnv(
-          spec.argv,
-          extraWorkerEnv(worker.id, worker.name, worker.depth),
-          spec.env,
-        );
-    const { location, actualLayout } = await openWorkerPane({
-      sessionId,
-      parentWindowId: host ? null : worker.parentWindowId,
-      parentBlockId: host ? null : worker.parentBlockId,
-      layout: worker.layout,
-      startMinimized: worker.startMinimized,
-      keepOpen: worker.keepOpen,
-      label: workerPaneLabel(worker.name, worker.agent, "working"),
-      cwd: worker.cwd,
-      argv,
-      host,
-    });
-    updated = {
-      ...updated,
-      rex: location,
-      layout: actualLayout,
-      updatedAt: Date.now(),
-    };
-    await writeWorker(updated);
+  } catch (error) {
+    await rollback();
+    throw error;
   }
 
   if (options?.wait === false) {
@@ -1254,12 +1331,7 @@ export async function listSessionWorkers(options?: {
 export async function inspectWorker(
   query: string,
   options?: { lines?: number },
-): Promise<{
-  worker: WorkerRecord;
-  screenTail: string | null;
-  latestResult: TurnResult | null;
-  diffStat: string | null;
-}> {
+): Promise<WorkerInspection> {
   const found = await requireWorker(query);
   const worker = await reconcileWorker(found);
   const tail = worker.rex ? await screenTail(worker.rex, options?.lines ?? 40) : null;
@@ -1275,36 +1347,7 @@ export async function inspectWorker(
   return { worker, screenTail: tail, latestResult, diffStat };
 }
 
-export async function cancelWorker(query: string): Promise<WorkerRecord> {
-  const found = await requireWorker(query);
-  const worker = await reconcileWorker(found);
-  if (await isTakenOver(worker.id)) {
-    throw new Error(`Worker "${worker.name}" was taken over by the user`);
-  }
-
-  await terminateWorkerProcess(worker);
-  if (worker.rex && !worker.host && !worker.rex.host) {
-    await closeBlock(worker.rex).catch(() => undefined);
-  }
-  let worktree = worker.worktree;
-  if (worktree && !worktree.removedAt) {
-    worktree = await finishWorktree(worktree);
-  }
-  const now = Date.now();
-  const updated: WorkerRecord = {
-    ...worker,
-    ...(worktree ? { worktree } : {}),
-    status: "cancelled",
-    rex: null,
-    waiting: null,
-    finishedAt: now,
-    updatedAt: now,
-  };
-  await writeWorker(updated);
-  return updated;
-}
-
-export async function closeWorker(query: string): Promise<WorkerRecord> {
+async function stopWorker(query: string, mode: "cancel" | "close"): Promise<WorkerRecord> {
   const found = await requireWorker(query);
   const worker = await reconcileWorker(found);
   if (await isTakenOver(worker.id)) {
@@ -1321,18 +1364,30 @@ export async function closeWorker(query: string): Promise<WorkerRecord> {
   }
   const now = Date.now();
   const status: WorkerStatus =
-    worker.status === "failed" || worker.status === "cancelled" ? worker.status : "completed";
+    mode === "cancel"
+      ? "cancelled"
+      : worker.status === "failed" || worker.status === "cancelled"
+        ? worker.status
+        : "completed";
   const updated: WorkerRecord = {
     ...worker,
     ...(worktree ? { worktree } : {}),
     status,
     rex: null,
     waiting: null,
-    finishedAt: worker.finishedAt ?? now,
+    finishedAt: mode === "cancel" ? now : (worker.finishedAt ?? now),
     updatedAt: now,
   };
   await writeWorker(updated);
   return updated;
+}
+
+export function cancelWorker(query: string): Promise<WorkerRecord> {
+  return stopWorker(query, "cancel");
+}
+
+export function closeWorker(query: string): Promise<WorkerRecord> {
+  return stopWorker(query, "close");
 }
 
 export async function takeoverWorker(
@@ -1368,8 +1423,9 @@ export async function changeWorkerLayout(
 ): Promise<WorkerRecord> {
   const found = await requireWorker(query);
   const { location, layout: actualLayout } = await switchWorkerLayout(found, layout, options);
+  const fresh = await readWorker(found.id);
   const updated: WorkerRecord = {
-    ...found,
+    ...fresh,
     rex: location,
     layout: actualLayout,
     updatedAt: Date.now(),

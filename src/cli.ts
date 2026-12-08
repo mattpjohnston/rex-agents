@@ -1,28 +1,28 @@
 import { handleStopHook, type HookKind } from "./hook.ts";
 import { runMcpServer } from "./mcp.ts";
-import { formatMessages, readAgentInbox, sendAgentMessage } from "./messages.ts";
+import {
+  defaultIdentity,
+  defaultSessionId,
+  formatMessages,
+  readAgentInbox,
+  sendAgentMessage,
+} from "./messages.ts";
+import { listRexHosts } from "./rex.ts";
 import {
   cancelWorker,
   changeWorkerLayout,
   closeWorker,
   delegateWorker,
+  formatWorkerInspection,
+  formatWorkerList,
   inspectWorker,
-  listAvailableHosts,
   listSessionWorkers,
   sendToWorker,
   takeoverWorker,
   waitForWorkers,
 } from "./runtime.ts";
 import { applyHooksSetup, defaultRepoRoot, formatSetupGuide } from "./setup.ts";
-import {
-  AccessMode,
-  AgentKind,
-  EffortLevel,
-  LayoutMode,
-  errorText,
-  parseSchema,
-  type WorkerRecord,
-} from "./types.ts";
+import { AccessMode, AgentKind, EffortLevel, LayoutMode, errorText, parseSchema } from "./types.ts";
 
 interface ParsedFlags {
   flags: Map<string, string | boolean>;
@@ -116,28 +116,6 @@ function printJson(value: unknown): void {
 
 function printLine(text: string): void {
   process.stdout.write(`${text}\n`);
-}
-
-function formatWorkersTable(workers: readonly WorkerRecord[]): string {
-  if (workers.length === 0) return "No workers found.";
-  return workers
-    .map((w) => {
-      const branch = w.worktree?.branch ?? w.continuedWorktree?.branch;
-      const parts = [w.id.slice(0, 12), `${w.name} [${w.agent}]`, w.status, w.layout, w.lifecycle];
-      if (w.host) parts.push(`host=${w.host}`);
-      if (branch) parts.push(`branch=${branch}`);
-      if (w.waiting) parts.push(`waiting:${w.waiting.kind}`);
-      return parts.join("  ");
-    })
-    .join("\n");
-}
-
-function defaultIdentity(): string {
-  return process.env.REX_AGENT_NAME?.trim() || "coordinator";
-}
-
-function defaultSessionId(): string | null {
-  return process.env.REX_SESSION?.trim() || null;
 }
 
 async function readAllStdin(): Promise<string> {
@@ -250,7 +228,7 @@ export async function main(argv: string[]): Promise<void> {
 
     case "hosts": {
       const { flags } = parseArgs(rest, new Set(), new Set(["json"]));
-      const hosts = await listAvailableHosts();
+      const hosts = await listRexHosts();
       if (boolFlag(flags, "json")) {
         printJson(hosts);
       } else if (hosts.length === 0) {
@@ -298,7 +276,7 @@ export async function main(argv: string[]): Promise<void> {
       if (boolFlag(flags, "json")) {
         printJson(workers);
       } else {
-        printLine(formatWorkersTable(workers));
+        printLine(formatWorkerList(workers));
       }
       return;
     }
@@ -333,22 +311,7 @@ export async function main(argv: string[]): Promise<void> {
         printJson(result);
         return;
       }
-      const out = [
-        `${result.worker.name} [${result.worker.agent}] (${result.worker.id})`,
-        `status=${result.worker.status} layout=${result.worker.layout} lifecycle=${result.worker.lifecycle} turn=${result.worker.turnSeq}`,
-      ];
-      if (result.worker.host) out.push(`host=${result.worker.host}`);
-      if (result.worker.cwd) out.push(`cwd=${result.worker.cwd}`);
-      if (result.diffStat) out.push("", "Diff stat:", result.diffStat);
-      if (result.latestResult) {
-        out.push(
-          "",
-          `Turn #${result.latestResult.seq} (${result.latestResult.outcome}):`,
-          result.latestResult.assistantText || "(empty)",
-        );
-      }
-      if (result.screenTail) out.push("", "Screen tail:", result.screenTail);
-      printLine(out.join("\n"));
+      printLine(formatWorkerInspection(result));
       return;
     }
 
