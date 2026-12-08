@@ -13,8 +13,9 @@ Each worker runs as a real interactive CLI session in Rex, quiet by default in a
 - **Quiet by default, switchable live:** New workers open in a minimized floating drawer (`layout: "drawer"`, `startMinimized: true`) bound to the parent window so opening or closing never reflows the parent terminal. Switch any live worker between `drawer`, `split`, and `tab` on the fly.
 - **Focus-safe auto-close:** Unfocused ephemeral panes close when done. If you are currently focused in a worker pane when it finishes, it relabels to `✓ <name> [<agent>]` and stays open while still returning the result to the parent.
 - **Git worktree isolation:** Pass `--worktree` / `worktree: true` to isolate parallel writers in `<repo>.worktrees/<name>-<id>` on branch `rex-agent/<name>-<id>`. Clean empty worktrees are removed automatically; dirty or committed worktrees stay with a `git diff --stat` summary.
-- **Inter-agent messaging:** File-backed per-message mailbox (`message send` / `message inbox` or MCP `rex_message`) with per-reader cursors.
-- **Universal Rex cockpit:** `rex/agents.lua` binds drawer toggle, fleet picker (`rex.ui.pick`), layout cycle, takeover, jump-to-parent, and next-waiting (which auto-expands minimized drawers) across all four CLIs.
+- **Inter-agent messaging and parent wakeups:** File-backed per-message mailbox (`message send` / `message inbox` or MCP `rex_message`) with per-reader cursors. Background workers automatically post a completion summary to their parent inbox, and wake a parent Codex Chief natively via `codex queue`.
+- **Remote Rex hosts:** Target any Rex host configured in `rex hosts` with `--host <label>` on the CLI or `host` in `rex_delegate`. List available hosts with `rex-agents hosts`.
+- **Universal Rex cockpit and live watcher:** `rex/agents.lua` binds drawer toggle, fleet picker (`rex.ui.pick`), layout cycle, takeover, jump-to-parent, next-waiting (auto-expanding minimized drawers), and the detached live watcher (`rex/watcher.lua` via `rex_agents_watcher` / `agents/w`) for real-time OSC 7501 status labels and macOS notifications.
 
 ## Requirements
 
@@ -64,16 +65,43 @@ rex.bind("agents/l", "rex_agents_cycle_layout")
 rex.bind("agents/t", "rex_agents_takeover")
 rex.bind("agents/b", "rex_agents_jump_parent")
 rex.bind("agents/n", "rex_agents_next_waiting")
+rex.bind("agents/w", "rex_agents_watcher")
+```
+
+### Live event watcher
+
+`rex/watcher.lua` listens to Rex `terminal.program_status_changed` events (`--all`) without polling. It updates managed worker block and single-block window labels live (`⚠` blocked, `✗` failed, `⏳` working, `✓` done, `↳` idle persistent) and sends macOS notifications when an unfocused or minimized worker blocks, fails, or finishes.
+
+Toggle it in a detached background block (no extra tab) with `agents/w` (`rex_agents_watcher`), or run it directly:
+
+```sh
+rex do /path/to/rex-agents/rex/watcher.lua --all
+```
+
+### Rex session resume
+
+Add `resume.trust.*` rules to `~/.config/rex/init.lua` so Rex trusts resuming agent sessions automatically in your project directories:
+
+```lua
+local trusted_dirs = { "~/Code", "~/repos" }
+rex.set("resume.trust.claude.dir", trusted_dirs)
+rex.set("resume.trust.codex.dir", trusted_dirs)
+rex.set("resume.trust.pi.dir", trusted_dirs)
+rex.set("resume.trust.opencode.dir", trusted_dirs)
+rex.set("resume.trust.antigravity", {
+  command = { { "agy", "antigravity" }, { "-r", "--resume", "--conversation" }, rex.match.uuid },
+  dir = trusted_dirs,
+})
 ```
 
 ## MCP tools
 
-| Tool                 | Purpose                                                                                                                                                                                                                                                |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `rex_delegate`       | Spawn an `ephemeral` or `persistent` worker (`claude`, `codex`, `pi`, `agy`) with optional `worktree`, `access` (`write` / `inspect` / `read`), `layout` (`drawer` / `split` / `tab`), `visible`, `background`, `model`, `effort`, and `continueFrom`. |
-| `rex_worker_send`    | Send a follow-up prompt to a warm persistent worker.                                                                                                                                                                                                   |
-| `rex_worker_control` | `list`, `wait`, `inspect`, `cancel`, `close`, or `layout` (`drawer` / `split` / `tab`).                                                                                                                                                                |
-| `rex_message`        | `send` a message to a named worker, `coordinator`, or `all`, or read your `inbox`.                                                                                                                                                                     |
+| Tool                 | Purpose                                                                                                                                                                                                                                                        |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rex_delegate`       | Spawn an `ephemeral` or `persistent` worker (`claude`, `codex`, `pi`, `agy`) with optional `worktree`, `access` (`write` / `inspect` / `read`), `layout` (`drawer` / `split` / `tab`), `host`, `visible`, `background`, `model`, `effort`, and `continueFrom`. |
+| `rex_worker_send`    | Send a follow-up prompt to a warm persistent worker.                                                                                                                                                                                                           |
+| `rex_worker_control` | `list`, `wait`, `inspect`, `cancel`, `close`, or `layout` (`drawer` / `split` / `tab`).                                                                                                                                                                        |
+| `rex_message`        | `send` a message to a named worker, `coordinator`, or `all`, or read your `inbox`.                                                                                                                                                                             |
 
 ## CLI usage
 
@@ -89,6 +117,10 @@ node bin/rex-agents.mjs send backend "Add unit tests for signature verification"
 node bin/rex-agents.mjs layout backend split --focus
 node bin/rex-agents.mjs inspect backend
 node bin/rex-agents.mjs close backend
+
+# List configured Rex hosts and spawn a worker on a remote host
+node bin/rex-agents.mjs hosts
+node bin/rex-agents.mjs run codex --host ws --name remote-build --bg "Run the full test suite"
 
 # Peer messages
 node bin/rex-agents.mjs message send backend --from chief "Rebase onto main before finishing"
