@@ -120,6 +120,7 @@ export async function readConfig(): Promise<Config> {
     startMinimized: parsed.startMinimized ?? DEFAULT_CONFIG.startMinimized,
     keepOpen: parsed.keepOpen ?? DEFAULT_CONFIG.keepOpen,
     keepWorkersForDays: parsed.keepWorkersForDays ?? DEFAULT_CONFIG.keepWorkersForDays,
+    autoNotifyParent: parsed.autoNotifyParent ?? DEFAULT_CONFIG.autoNotifyParent,
   };
 }
 

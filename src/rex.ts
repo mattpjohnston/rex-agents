@@ -81,13 +81,25 @@ function rexBin(): string {
   return process.env.REX_AGENTS_REX ?? "rex";
 }
 
+export interface RexHostInfo {
+  id: string;
+  label: string;
+  endpoints: string[];
+}
+
+function withHost(args: string[], host?: string | null): string[] {
+  const clean = host?.trim();
+  return clean ? ["-S", clean, ...args] : args;
+}
+
 export async function rexCommand(
   args: string[],
+  host?: string | null,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolvePromise, reject) => {
     execFile(
       rexBin(),
-      args,
+      withHost(args, host),
       { encoding: "utf8", timeout: 15_000, maxBuffer: 4 * 1024 * 1024 },
       (error, stdout, stderr) => {
         if (error && (error.killed || typeof error.code !== "number")) {
@@ -100,8 +112,11 @@ export async function rexCommand(
   });
 }
 
-export async function rexJson(args: string[]): Promise<Record<string, unknown>> {
-  const reply = await rexCommand(args);
+export async function rexJson(
+  args: string[],
+  host?: string | null,
+): Promise<Record<string, unknown>> {
+  const reply = await rexCommand(args, host);
   if (reply.code !== 0) throw new Error(`Rex exit ${reply.code}: ${reply.stderr.trim()}`);
   return asObject(JSON.parse(reply.stdout));
 }
@@ -109,8 +124,47 @@ export async function rexJson(args: string[]): Promise<Record<string, unknown>> 
 export async function rexApiCall(
   method: string,
   payload: Record<string, unknown>,
+  host?: string | null,
 ): Promise<Record<string, unknown>> {
-  return rexJson(["api", "call", method, JSON.stringify(payload)]);
+  return rexJson(["api", "call", method, JSON.stringify(payload)], host);
+}
+
+export async function listRexHosts(): Promise<RexHostInfo[]> {
+  const reply = await rexJson(["hosts", "--json"]);
+  if (!Array.isArray(reply.hosts)) return [];
+  const out: RexHostInfo[] = [];
+  for (const raw of reply.hosts) {
+    const entry = asObject(raw);
+    const host = entry.host && typeof entry.host === "object" ? asObject(entry.host) : entry;
+    const label = typeof host.label === "string" ? host.label : "";
+    if (!label) continue;
+    const id = typeof host.id === "string" ? host.id : label;
+    const endpoints = Array.isArray(host.endpoints)
+      ? host.endpoints.filter((e): e is string => typeof e === "string")
+      : [];
+    out.push({ id, label, endpoints });
+  }
+  return out;
+}
+
+export async function ensureRemoteSession(
+  host: string,
+  sessionLabel = "rex-agents",
+): Promise<string> {
+  const listed = await rexJson(["ls", "--json"], host);
+  if (Array.isArray(listed.sessions)) {
+    for (const raw of listed.sessions) {
+      const entry = asObject(raw);
+      if (entry.label === sessionLabel && typeof entry.session_id === "string") {
+        return entry.session_id;
+      }
+    }
+  }
+  const created = await rexJson(["new", sessionLabel, "--json"], host);
+  if (typeof created.session_id !== "string") {
+    throw new Error(`Rex remote host "${host}" did not return a session_id`);
+  }
+  return created.session_id;
 }
 
 export interface RexWhoami {
@@ -144,8 +198,8 @@ export async function requireLocalRex(): Promise<RexWhoami> {
   return { sessionId, windowId, blockId };
 }
 
-export async function sessionView(sessionId: string): Promise<SessionView> {
-  const raw = await rexApiCall("session.view", { session_id: sessionId });
+export async function sessionView(sessionId: string, host?: string | null): Promise<SessionView> {
+  const raw = await rexApiCall("session.view", { session_id: sessionId }, host);
   const rawWindows = Array.isArray(raw.windows) ? raw.windows : [];
   const windows: SessionViewWindow[] = [];
   for (const w of rawWindows) {
@@ -192,9 +246,10 @@ export async function sessionView(sessionId: string): Promise<SessionView> {
 export async function locateBlock(
   blockId: string,
   sessionHint?: string,
+  host?: string | null,
 ): Promise<RexLocation | null> {
   const trySession = async (sessionId: string): Promise<RexLocation | null> => {
-    const view = await sessionView(sessionId).catch(() => null);
+    const view = await sessionView(sessionId, host).catch(() => null);
     if (view) {
       for (const win of view.windows) {
         for (const layer of win.layers) {
@@ -204,12 +259,13 @@ export async function locateBlock(
               windowId: win.windowId,
               blockId,
               layerId: layer.layerId,
+              ...(host ? { host } : {}),
             };
           }
         }
       }
     }
-    const listed = await rexApiCall("session.list_blocks", { session_id: sessionId }).catch(
+    const listed = await rexApiCall("session.list_blocks", { session_id: sessionId }, host).catch(
       () => null,
     );
     if (listed && Array.isArray(listed.blocks)) {
@@ -221,6 +277,7 @@ export async function locateBlock(
             windowId: typeof block.window_id === "string" ? block.window_id : null,
             blockId,
             layerId: null,
+            ...(host ? { host } : {}),
           };
         }
       }
@@ -232,7 +289,7 @@ export async function locateBlock(
     const found = await trySession(sessionHint);
     if (found) return found;
   }
-  const listed = await rexJson(["ls", "--json"]);
+  const listed = await rexJson(["ls", "--json"], host);
   if (!Array.isArray(listed.sessions)) return null;
   for (const entry of listed.sessions) {
     const sessionId = asObject(entry).session_id;
@@ -245,7 +302,7 @@ export async function locateBlock(
 
 export async function isBlockFocused(location: RexLocation): Promise<boolean> {
   try {
-    const view = await sessionView(location.sessionId);
+    const view = await sessionView(location.sessionId, location.host);
     const active = view.windows.find((w) => w.windowId === view.activeWindowId);
     if (!active || active.focusedBlockId !== location.blockId) return false;
     const layer = active.layers.find((l) => l.blocks.some((b) => b.blockId === location.blockId));
@@ -259,15 +316,10 @@ export async function terminalSize(
   location: RexLocation,
 ): Promise<{ cols: number; rows: number } | null> {
   try {
-    const reply = await rexJson([
-      "block",
-      "call",
-      "-s",
-      location.sessionId,
-      "-b",
-      location.blockId,
-      "size",
-    ]);
+    const reply = await rexJson(
+      ["block", "call", "-s", location.sessionId, "-b", location.blockId, "size"],
+      location.host,
+    );
     const cols = typeof reply.columns === "number" ? reply.columns : null;
     const rows = typeof reply.rows === "number" ? reply.rows : null;
     return cols && rows ? { cols, rows } : null;
@@ -278,9 +330,10 @@ export async function terminalSize(
 
 function shellBlockNode(options: {
   label: string;
-  cwd: string;
+  cwd?: string;
   keepOpen: boolean;
   argv: string[];
+  remote?: boolean;
 }): Record<string, unknown> {
   return {
     block: {
@@ -289,9 +342,11 @@ function shellBlockNode(options: {
       options: {
         shell: "none",
         command: options.argv,
-        cwd: options.cwd,
+        ...(options.cwd && !options.remote ? { cwd: options.cwd } : {}),
         exit: { on_completion: !options.keepOpen },
-        path_prepend: (process.env.PATH ?? "").split(delimiter).filter(Boolean),
+        ...(!options.remote
+          ? { path_prepend: (process.env.PATH ?? "").split(delimiter).filter(Boolean) }
+          : {}),
       },
     },
   };
@@ -306,23 +361,36 @@ export async function openFloatingDrawer(options: {
   argv: string[];
   minimized: boolean;
   bounds?: readonly [number, number, number, number];
+  host?: string | null;
 }): Promise<RexLocation> {
-  const reply = await rexApiCall("session.new_layer", {
-    session_id: options.sessionId,
-    window_id: options.windowId,
-    bounds: [...(options.bounds ?? DRAWER_BOUNDS)],
-    focus: false,
-    layout: shellBlockNode(options),
-  });
+  const reply = await rexApiCall(
+    "session.new_layer",
+    {
+      session_id: options.sessionId,
+      window_id: options.windowId,
+      bounds: [...(options.bounds ?? DRAWER_BOUNDS)],
+      focus: false,
+      layout: shellBlockNode({ ...options, remote: Boolean(options.host) }),
+    },
+    options.host,
+  );
   const blockId = Array.isArray(reply.block_ids) ? reply.block_ids[0] : undefined;
   const layerId = typeof reply.layer_id === "string" ? reply.layer_id : null;
   if (typeof blockId !== "string" || !layerId) {
     throw new Error("Rex session.new_layer returned invalid block/layer IDs");
   }
   if (options.minimized) {
-    await setLayerState(options.sessionId, layerId, "minimized", false).catch(() => undefined);
+    await setLayerState(options.sessionId, layerId, "minimized", false, options.host).catch(
+      () => undefined,
+    );
   }
-  return { sessionId: options.sessionId, windowId: options.windowId, blockId, layerId };
+  return {
+    sessionId: options.sessionId,
+    windowId: options.windowId,
+    blockId,
+    layerId,
+    ...(options.host ? { host: options.host } : {}),
+  };
 }
 
 export async function setLayerState(
@@ -330,13 +398,18 @@ export async function setLayerState(
   layerId: string,
   state: "normal" | "minimized",
   focus = false,
+  host?: string | null,
 ): Promise<void> {
-  await rexApiCall("session.set_layer_state", {
-    session_id: sessionId,
-    layer_id: layerId,
-    state,
-    ...(state === "normal" && focus ? { focus: true } : {}),
-  });
+  await rexApiCall(
+    "session.set_layer_state",
+    {
+      session_id: sessionId,
+      layer_id: layerId,
+      state,
+      ...(state === "normal" && focus ? { focus: true } : {}),
+    },
+    host,
+  );
 }
 
 export async function openSplitPane(options: {
@@ -349,20 +422,33 @@ export async function openSplitPane(options: {
   cwd: string;
   keepOpen: boolean;
   argv: string[];
+  host?: string | null;
 }): Promise<RexLocation> {
-  const reply = await rexApiCall("session.new_split", {
-    session_id: options.sessionId,
-    anchor_id: options.anchorBlockId,
-    direction: options.direction ?? "horizontal",
-    side: options.side ?? "after",
-    ratio: options.ratio ?? 0.58,
-    focus: false,
-    layout: shellBlockNode(options),
-  });
+  const reply = await rexApiCall(
+    "session.new_split",
+    {
+      session_id: options.sessionId,
+      anchor_id: options.anchorBlockId,
+      direction: options.direction ?? "horizontal",
+      side: options.side ?? "after",
+      ratio: options.ratio ?? 0.58,
+      focus: false,
+      layout: shellBlockNode({ ...options, remote: Boolean(options.host) }),
+    },
+    options.host,
+  );
   const blockId = Array.isArray(reply.block_ids) ? reply.block_ids[0] : undefined;
   if (typeof blockId !== "string") throw new Error("Rex session.new_split returned no block ID");
-  const located = await locateBlock(blockId, options.sessionId).catch(() => null);
-  return located ?? { sessionId: options.sessionId, windowId: null, blockId, layerId: null };
+  const located = await locateBlock(blockId, options.sessionId, options.host).catch(() => null);
+  return (
+    located ?? {
+      sessionId: options.sessionId,
+      windowId: null,
+      blockId,
+      layerId: null,
+      ...(options.host ? { host: options.host } : {}),
+    }
+  );
 }
 
 export async function openAdjacentTab(options: {
@@ -372,46 +458,68 @@ export async function openAdjacentTab(options: {
   cwd: string;
   keepOpen: boolean;
   argv: string[];
+  host?: string | null;
 }): Promise<RexLocation> {
-  const reply = await rexApiCall("session.new_window", {
-    session_id: options.sessionId,
-    window_label: options.label,
-    focus: false,
-    layout: shellBlockNode(options),
-  });
+  const reply = await rexApiCall(
+    "session.new_window",
+    {
+      session_id: options.sessionId,
+      window_label: options.label,
+      focus: false,
+      layout: shellBlockNode({ ...options, remote: Boolean(options.host) }),
+    },
+    options.host,
+  );
   const blockId = Array.isArray(reply.block_ids) ? reply.block_ids[0] : undefined;
   const windowId = typeof reply.window_id === "string" ? reply.window_id : null;
   if (typeof blockId !== "string" || !windowId) {
     throw new Error("Rex session.new_window returned invalid IDs");
   }
   if (options.afterWindowId) {
-    const view = await sessionView(options.sessionId).catch(() => null);
+    const view = await sessionView(options.sessionId, options.host).catch(() => null);
     if (view) {
       const parentIdx = view.windows.findIndex((w) => w.windowId === options.afterWindowId);
       const nextWin = parentIdx >= 0 ? view.windows[parentIdx + 1] : undefined;
       if (nextWin && nextWin.windowId !== windowId) {
-        await rexApiCall("session.move_window", {
-          session_id: options.sessionId,
-          window_id: windowId,
-          before_window_id: nextWin.windowId,
-        }).catch(() => undefined);
+        await rexApiCall(
+          "session.move_window",
+          {
+            session_id: options.sessionId,
+            window_id: windowId,
+            before_window_id: nextWin.windowId,
+          },
+          options.host,
+        ).catch(() => undefined);
       }
     }
   }
-  const located = await locateBlock(blockId, options.sessionId).catch(() => null);
-  return located ?? { sessionId: options.sessionId, windowId, blockId, layerId: null };
+  const located = await locateBlock(blockId, options.sessionId, options.host).catch(() => null);
+  return (
+    located ?? {
+      sessionId: options.sessionId,
+      windowId,
+      blockId,
+      layerId: null,
+      ...(options.host ? { host: options.host } : {}),
+    }
+  );
 }
 
 export async function floatBlock(
   sessionId: string,
   blockId: string,
   bounds: readonly [number, number, number, number] = DRAWER_BOUNDS,
+  host?: string | null,
 ): Promise<string | null> {
-  const reply = await rexApiCall("session.float_block", {
-    session_id: sessionId,
-    block_id: blockId,
-    bounds: [...bounds],
-  });
+  const reply = await rexApiCall(
+    "session.float_block",
+    {
+      session_id: sessionId,
+      block_id: blockId,
+      bounds: [...bounds],
+    },
+    host,
+  );
   return typeof reply.layer_id === "string" ? reply.layer_id : null;
 }
 
@@ -422,110 +530,138 @@ export async function moveBlock(options: {
   direction?: "horizontal" | "vertical";
   side?: "before" | "after";
   ratio?: number;
+  host?: string | null;
 }): Promise<void> {
-  await rexApiCall("session.move_block", {
-    session_id: options.sessionId,
-    block_id: options.blockId,
-    anchor_block_id: options.anchorBlockId,
-    direction: options.direction ?? "horizontal",
-    side: options.side ?? "after",
-    ratio: options.ratio ?? 0.58,
-  });
+  await rexApiCall(
+    "session.move_block",
+    {
+      session_id: options.sessionId,
+      block_id: options.blockId,
+      anchor_block_id: options.anchorBlockId,
+      direction: options.direction ?? "horizontal",
+      side: options.side ?? "after",
+      ratio: options.ratio ?? 0.58,
+    },
+    options.host,
+  );
 }
 
 export async function swapBlocks(
   sessionId: string,
   blockId: string,
   otherBlockId: string,
+  host?: string | null,
 ): Promise<void> {
-  await rexApiCall("session.swap_blocks", {
-    session_id: sessionId,
-    block_id: blockId,
-    other_block_id: otherBlockId,
-  });
+  await rexApiCall(
+    "session.swap_blocks",
+    {
+      session_id: sessionId,
+      block_id: blockId,
+      other_block_id: otherBlockId,
+    },
+    host,
+  );
 }
 
 export async function setBlockLabel(
   sessionId: string,
   blockId: string,
   label: string,
+  host?: string | null,
 ): Promise<void> {
-  await rexApiCall("session.set_block_label", {
-    session_id: sessionId,
-    block_id: blockId,
-    label,
-  }).catch(() => undefined);
+  await rexApiCall(
+    "session.set_block_label",
+    {
+      session_id: sessionId,
+      block_id: blockId,
+      label,
+    },
+    host,
+  ).catch(() => undefined);
 }
 
 export async function setWindowLabel(
   sessionId: string,
   windowId: string,
   label: string,
+  host?: string | null,
 ): Promise<void> {
-  await rexApiCall("session.set_window_label", {
-    session_id: sessionId,
-    window_id: windowId,
-    label,
-  }).catch(() => undefined);
+  await rexApiCall(
+    "session.set_window_label",
+    {
+      session_id: sessionId,
+      window_id: windowId,
+      label,
+    },
+    host,
+  ).catch(() => undefined);
 }
 
 export async function closeBlock(location: RexLocation): Promise<void> {
-  const reply = await rexCommand(["block", "close", "-s", location.sessionId, location.blockId]);
+  const reply = await rexCommand(
+    ["block", "close", "-s", location.sessionId, location.blockId],
+    location.host,
+  );
   if (reply.code !== 0 && reply.code !== 3) {
     throw new Error(`Rex block close exit ${reply.code}: ${reply.stderr.trim()}`);
   }
 }
 
 export async function focusBlock(location: RexLocation): Promise<void> {
-  const current = await locateBlock(location.blockId, location.sessionId);
+  const current = await locateBlock(location.blockId, location.sessionId, location.host);
   if (!current) throw new Error(`Rex block ${location.blockId} is closed`);
   if (current.layerId && current.windowId) {
-    const view = await sessionView(current.sessionId).catch(() => null);
+    const view = await sessionView(current.sessionId, location.host).catch(() => null);
     const win = view?.windows.find((w) => w.windowId === current.windowId);
     const layer = win?.layers.find((l) => l.layerId === current.layerId);
     if (layer?.kind === "floating" && layer.state === "minimized") {
-      await setLayerState(current.sessionId, current.layerId, "normal", true);
+      await setLayerState(current.sessionId, current.layerId, "normal", true, location.host);
     }
   }
-  await rexApiCall("session.focus_block", {
-    session_id: current.sessionId,
-    block_id: current.blockId,
-  });
+  await rexApiCall(
+    "session.focus_block",
+    {
+      session_id: current.sessionId,
+      block_id: current.blockId,
+    },
+    location.host,
+  );
   if (current.windowId) {
-    await rexCommand([
-      "do",
-      "session.select",
-      `session_id=${current.sessionId}`,
-      `window_id=${current.windowId}`,
-      "--json",
-    ]).catch(() => undefined);
+    await rexCommand(
+      [
+        "do",
+        "session.select",
+        `session_id=${current.sessionId}`,
+        `window_id=${current.windowId}`,
+        "--json",
+      ],
+      location.host,
+    ).catch(() => undefined);
   }
 }
 
 export async function terminalWrite(location: RexLocation, data: string): Promise<void> {
-  await rexJson([
-    "block",
-    "call",
-    "-s",
-    location.sessionId,
-    "-b",
-    location.blockId,
-    "write",
-    JSON.stringify({ data }),
-  ]);
-}
-
-export async function inspectProcessAt(location: RexLocation): Promise<ProcessStatus> {
-  try {
-    const reply = await rexCommand([
+  await rexJson(
+    [
       "block",
       "call",
       "-s",
       location.sessionId,
       "-b",
       location.blockId,
-      "process",
-    ]);
+      "write",
+      JSON.stringify({ data }),
+    ],
+    location.host,
+  );
+}
+
+export async function inspectProcessAt(location: RexLocation): Promise<ProcessStatus> {
+  try {
+    const reply = await rexCommand(
+      ["block", "call", "-s", location.sessionId, "-b", location.blockId, "process"],
+      location.host,
+    );
     if (reply.code !== 0) return { state: "unknown" };
     const data = asObject(JSON.parse(reply.stdout));
     if (data.last_exit && typeof data.last_exit === "object") {
@@ -546,7 +682,7 @@ export async function observeProcess(
   location: RexLocation,
 ): Promise<{ location: RexLocation | null; process: ProcessStatus }> {
   try {
-    const current = await locateBlock(location.blockId, location.sessionId);
+    const current = await locateBlock(location.blockId, location.sessionId, location.host);
     if (!current) return { location: null, process: { state: "exited", code: null } };
     return { location: current, process: await inspectProcessAt(current) };
   } catch {
@@ -556,15 +692,10 @@ export async function observeProcess(
 
 export async function programStatus(location: RexLocation): Promise<ProgramStatusRecord[]> {
   try {
-    const reply = await rexJson([
-      "block",
-      "call",
-      "-s",
-      location.sessionId,
-      "-b",
-      location.blockId,
-      "program_status",
-    ]);
+    const reply = await rexJson(
+      ["block", "call", "-s", location.sessionId, "-b", location.blockId, "program_status"],
+      location.host,
+    );
     if (!Array.isArray(reply.records)) return [];
     const out: ProgramStatusRecord[] = [];
     for (const raw of reply.records) {
@@ -586,15 +717,10 @@ export async function programStatus(location: RexLocation): Promise<ProgramStatu
 
 export async function screenTail(location: RexLocation, lines = 25): Promise<string | null> {
   try {
-    const reply = await rexCommand([
-      "capture",
-      "-s",
-      location.sessionId,
-      "-b",
-      location.blockId,
-      "--trim",
-      "--unwrap",
-    ]);
+    const reply = await rexCommand(
+      ["capture", "-s", location.sessionId, "-b", location.blockId, "--trim", "--unwrap"],
+      location.host,
+    );
     if (reply.code !== 0) return null;
     const text = reply.stdout.trimEnd().split("\n").slice(-lines).join("\n").trim();
     return text ? text.slice(-4000) : null;
@@ -623,6 +749,11 @@ export class RexEvents {
   private reconnect: ReturnType<typeof setTimeout> | undefined;
   private stopped = false;
   private readonly watched = new Set<string>();
+  private readonly host: string | null;
+
+  constructor(host?: string | null) {
+    this.host = host?.trim() || null;
+  }
 
   watch(blockId: string): void {
     this.watched.add(blockId);
@@ -641,7 +772,7 @@ export class RexEvents {
 
   private start(): void {
     if (this.child || this.stopped) return;
-    const child = spawn(rexBin(), ["events", "--all", "--json"], {
+    const child = spawn(rexBin(), withHost(["events", "--all", "--json"], this.host), {
       stdio: ["ignore", "pipe", "ignore"],
     });
     this.child = child;
