@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isRecord } from "./types.ts";
+import { errnoCode, isRecord } from "./types.ts";
 
 type HookFileStatus = "added" | "updated" | "unchanged";
 
@@ -57,7 +57,7 @@ async function readJsonObjectOrEmpty(filePath: string): Promise<Record<string, u
     }
     return parsed;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    if (errnoCode(error) === "ENOENT") return {};
     throw error;
   }
 }

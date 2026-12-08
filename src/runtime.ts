@@ -44,6 +44,7 @@ import {
   writeWorker,
 } from "./store.ts";
 import {
+  errnoCode,
   errorText,
   isRecord,
   isTerminalStatus,
@@ -152,7 +153,7 @@ export function sanitizeName(raw: string | undefined, fallback: string): string 
 
 function rankWorkers(candidates: readonly WorkerRecord[]): WorkerRecord | null {
   if (candidates.length === 0) return null;
-  const sorted = [...candidates].sort((a, b) => {
+  const sorted = candidates.toSorted((a, b) => {
     const aLive = isTerminalStatus(a.status) ? 0 : 1;
     const bLive = isTerminalStatus(b.status) ? 0 : 1;
     if (aLive !== bLive) return bLive - aLive;
@@ -685,7 +686,7 @@ function isPidAlive(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+    return errnoCode(error) === "EPERM";
   }
 }
 
@@ -835,13 +836,14 @@ async function waitForWorkerTurn(
       checking = true;
       try {
         do {
+          if (settled) return;
           pending = false;
           const check = await evaluate();
           if (check.done) {
             finish(check.worker, check.result);
             return;
           }
-        } while (pending && !settled);
+        } while (pending);
       } catch {
         void 0;
       } finally {
@@ -953,14 +955,7 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
   }
 
   const existing = await listWorkers();
-  const reconciled: WorkerRecord[] = [];
-  for (const w of existing) {
-    if (isTerminalStatus(w.status)) {
-      reconciled.push(w);
-    } else {
-      reconciled.push(await reconcileWorker(w));
-    }
-  }
+  const reconciled = await Promise.all(existing.map((w) => reconcileWorker(w)));
 
   const activeWorkers = reconciled.filter((w) => ACTIVE_SLOT_STATUSES.has(w.status));
   if (activeWorkers.length >= config.maxConcurrent) {
@@ -1298,11 +1293,7 @@ export async function waitForWorkers(
   const outcomes = await Promise.all(
     targets.map((w) => waitForWorkerTurn(w, w.turnSeq, options?.timeoutSeconds)),
   );
-  const reports: TurnOutcomeReport[] = [];
-  for (const outcome of outcomes) {
-    reports.push(await buildReport(outcome.worker, outcome.result));
-  }
-  return reports;
+  return Promise.all(outcomes.map((outcome) => buildReport(outcome.worker, outcome.result)));
 }
 
 export async function listSessionWorkers(options?: {
@@ -1310,22 +1301,20 @@ export async function listSessionWorkers(options?: {
   includeTerminal?: boolean;
 }): Promise<WorkerRecord[]> {
   const all = await listWorkers();
-  const out: WorkerRecord[] = [];
-  for (const w of all) {
-    const rec = isTerminalStatus(w.status) ? w : await reconcileWorker(w);
+  const reconciled = await Promise.all(all.map((w) => reconcileWorker(w)));
+  return reconciled.filter((rec) => {
     if (
       options?.sessionId &&
       rec.parentSessionId !== options.sessionId &&
       rec.rex?.sessionId !== options.sessionId
     ) {
-      continue;
+      return false;
     }
     if (options?.includeTerminal === false && isTerminalStatus(rec.status)) {
-      continue;
+      return false;
     }
-    out.push(rec);
-  }
-  return out;
+    return true;
+  });
 }
 
 export async function inspectWorker(

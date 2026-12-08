@@ -471,13 +471,13 @@ describe("MCP stdio JSON-RPC server", () => {
   });
 });
 
+const posixQuote = (arg: string) => `'${arg.replace(/'/g, "'\\''")}'`;
+
 describe("setup helper", () => {
   const dirs: string[] = [];
 
   afterEach(async () => {
-    for (const dir of dirs.splice(0)) {
-      await rm(dir, { recursive: true, force: true });
-    }
+    await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   });
 
   it("idempotently merges Codex and Antigravity Stop hooks while preserving existing hooks", async () => {
@@ -487,7 +487,6 @@ describe("setup helper", () => {
     const agyPath = join(dir, "gemini", "hooks.json");
     const binPath = join(dir, "bin", "rex-agents.mjs");
 
-    const posixQuote = (arg: string) => `'${arg.replace(/'/g, "'\\''")}'`;
     const dry = await applyHooksSetup({
       codexHooksPath: codexPath,
       agyHooksPath: agyPath,

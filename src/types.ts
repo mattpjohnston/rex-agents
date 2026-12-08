@@ -193,7 +193,7 @@ export function parseSchema<T extends TSchema>(schema: T, value: unknown): Stati
       `Invalid schema at ${first?.instancePath || "/"}: ${first?.message ?? "mismatch"}`,
     );
   }
-  return value as Static<T>;
+  return value;
 }
 
 export function isTerminalStatus(status: WorkerStatus): boolean {
@@ -207,6 +207,10 @@ export function isTerminalStatus(status: WorkerStatus): boolean {
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+export function errnoCode(error: unknown): string | undefined {
+  return isRecord(error) && typeof error.code === "string" ? error.code : undefined;
 }
 
 export function errorText(error: unknown): string {

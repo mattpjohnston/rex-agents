@@ -13,7 +13,7 @@ export interface AdapterLaunchOptions {
   access: AccessMode;
   prompt: string;
   promptFile: string;
-  cwd?: string;
+  cwd?: string | undefined;
   sessionDir: string;
   depth: number;
   model?: string | null;

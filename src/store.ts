@@ -20,6 +20,7 @@ import {
   AgentMessageSchema,
   ConfigSchema,
   DEFAULT_CONFIG,
+  errnoCode,
   isRecord,
   isTerminalStatus,
   parseSchema,
@@ -102,7 +103,7 @@ async function readJsonOrNull(filePath: string): Promise<unknown> {
     const raw = await readFile(filePath, "utf8");
     return JSON.parse(raw) as unknown;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    if (errnoCode(error) === "ENOENT") return null;
     throw error;
   }
 }
@@ -140,14 +141,11 @@ export async function listWorkers(): Promise<WorkerRecord[]> {
   try {
     entries = await readdir(workersDir());
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if (errnoCode(error) === "ENOENT") return [];
     throw error;
   }
-  const records: WorkerRecord[] = [];
-  for (const name of entries) {
-    const rec = await readWorkerOrNull(name);
-    if (rec) records.push(rec);
-  }
+  const loaded = await Promise.all(entries.map((name) => readWorkerOrNull(name)));
+  const records = loaded.filter((rec): rec is WorkerRecord => rec !== null);
   records.sort((a, b) => b.createdAt - a.createdAt);
   return records;
 }
@@ -170,7 +168,7 @@ export async function writeTurnResultOnce(result: TurnResult): Promise<boolean> 
     await link(tmp, target);
     return true;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+    if (errnoCode(error) === "EEXIST") return false;
     throw error;
   } finally {
     await unlink(tmp).catch(() => undefined);
@@ -203,7 +201,7 @@ export async function markTakenOver(workerId: string): Promise<"claimed" | "alre
     }
     return "claimed";
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") return "already";
+    if (errnoCode(error) === "EEXIST") return "already";
     throw error;
   }
 }
@@ -220,21 +218,23 @@ export async function listMessages(): Promise<AgentMessage[]> {
   try {
     entries = await readdir(messagesDir());
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if (errnoCode(error) === "ENOENT") return [];
     throw error;
   }
   entries.sort();
-  const out: AgentMessage[] = [];
-  for (const name of entries) {
-    if (!name.endsWith(".json")) continue;
-    try {
-      const raw = await readJsonOrNull(join(messagesDir(), name));
-      if (raw) out.push(parseSchema(AgentMessageSchema, raw));
-    } catch {
-      continue;
-    }
-  }
-  return out;
+  const loaded = await Promise.all(
+    entries
+      .filter((name) => name.endsWith(".json"))
+      .map(async (name): Promise<AgentMessage | null> => {
+        try {
+          const raw = await readJsonOrNull(join(messagesDir(), name));
+          return raw ? parseSchema(AgentMessageSchema, raw) : null;
+        } catch {
+          return null;
+        }
+      }),
+  );
+  return loaded.filter((msg): msg is AgentMessage => msg !== null);
 }
 
 function safeReaderFile(readerKey: string): string {
@@ -257,24 +257,27 @@ export async function writeInboxCursor(readerKey: string, lastTimestamp: number)
 export async function cleanupOldWorkers(maxAgeDays?: number): Promise<void> {
   const days = maxAgeDays ?? (await readConfig()).keepWorkersForDays;
   const cutoff = Date.now() - days * 86_400_000;
-  for (const rec of await listWorkers()) {
-    if (!isTerminalStatus(rec.status)) continue;
-    const stamp = rec.finishedAt ?? rec.updatedAt;
-    if (stamp < cutoff) {
-      await rm(workerPaths(rec.id).dir, { recursive: true, force: true }).catch(() => undefined);
-    }
-  }
+  const workers = await listWorkers();
+  await Promise.all(
+    workers
+      .filter((rec) => isTerminalStatus(rec.status) && (rec.finishedAt ?? rec.updatedAt) < cutoff)
+      .map((rec) =>
+        rm(workerPaths(rec.id).dir, { recursive: true, force: true }).catch(() => undefined),
+      ),
+  );
   let entries: string[] = [];
   try {
     entries = await readdir(messagesDir());
   } catch {
     return;
   }
-  for (const file of entries) {
-    const full = join(messagesDir(), file);
-    const info = await stat(full).catch(() => null);
-    if (info && info.mtimeMs < cutoff) {
-      await rm(full, { force: true }).catch(() => undefined);
-    }
-  }
+  await Promise.all(
+    entries.map(async (file) => {
+      const full = join(messagesDir(), file);
+      const info = await stat(full).catch(() => null);
+      if (info && info.mtimeMs < cutoff) {
+        await rm(full, { force: true }).catch(() => undefined);
+      }
+    }),
+  );
 }

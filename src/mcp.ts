@@ -242,7 +242,7 @@ function validateArgs<T extends TSchema>(schema: T, raw: unknown): Static<T> {
       `Invalid params at ${first?.instancePath || "/"}: ${first?.message ?? "schema mismatch"}`,
     );
   }
-  return raw as Static<T>;
+  return raw;
 }
 
 function textResult(text: string, isError = false): McpToolResult {

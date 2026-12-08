@@ -238,17 +238,20 @@ export async function switchWorkerLayout(
     const targetWin = findWindowById(view, targetWindowId);
     const minimizeOtherDrawers = async (keepLayerId: string | null) => {
       if (!targetWin) return;
-      for (const layer of targetWin.layers) {
-        if (
-          layer.kind === "floating" &&
-          layer.state !== "minimized" &&
-          layer.layerId !== keepLayerId
-        ) {
-          await setLayerState(sessionId, layer.layerId, "minimized", false, host).catch(
-            () => undefined,
-          );
-        }
-      }
+      await Promise.all(
+        targetWin.layers
+          .filter(
+            (layer) =>
+              layer.kind === "floating" &&
+              layer.state !== "minimized" &&
+              layer.layerId !== keepLayerId,
+          )
+          .map((layer) =>
+            setLayerState(sessionId, layer.layerId, "minimized", false, host).catch(
+              () => undefined,
+            ),
+          ),
+      );
     };
 
     if (
