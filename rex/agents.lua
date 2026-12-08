@@ -547,6 +547,77 @@ local function next_waiting(ctx)
   return { status = "no_waiting" }
 end
 
+local function spawn_worker(ctx)
+  if not (rex.ui and rex.ui.pick and rex.ui.input) then
+    error("rex_agents_spawn requires Rex UI support (rex.ui.pick / rex.ui.input)", 0)
+  end
+
+  local session_id, _, _, block_id = active_context(ctx)
+  local agent = pick_id(rex.ui.pick({
+    title = "Spawn Rex Agent",
+    items = {
+      { id = "claude", title = "Claude Code", subtitle = "claude", icon = "terminal" },
+      { id = "codex", title = "Codex CLI", subtitle = "codex", icon = "terminal" },
+      { id = "agy", title = "Antigravity", subtitle = "agy", icon = "terminal" },
+      { id = "pi", title = "Pi", subtitle = "pi", icon = "terminal" },
+    },
+  }))
+  if not agent then return { status = "cancelled" } end
+
+  local mode = pick_id(rex.ui.pick({
+    title = "Worker Mode (" .. agent .. ")",
+    items = {
+      { id = "persistent", title = "Persistent (stay warm for follow-ups)", icon = "terminal" },
+      { id = "ephemeral", title = "Ephemeral (one turn, auto-close)", icon = "clock" },
+      { id = "worktree", title = "Persistent + Git Worktree", icon = "folder" },
+    },
+  }))
+  if not mode then return { status = "cancelled" } end
+
+  local prompt = rex.ui.input({
+    title = "Task for " .. agent,
+    placeholder = "Describe the task…",
+    confirm = "Spawn",
+  })
+  if not prompt or prompt:gsub("%s+", "") == "" then return { status = "cancelled" } end
+
+  local cwd = nil
+  if session_id and block_id then
+    local pwd_res = rex.call("block.method", {
+      session_id = session_id,
+      block_id = block_id,
+      method = "pwd",
+      args = {},
+    })
+    if type(pwd_res) == "table" and type(pwd_res.pwd) == "string" and pwd_res.pwd ~= "" then
+      cwd = pwd_res.pwd
+    end
+  end
+
+  local args = { "run", agent, "--bg" }
+  if mode == "persistent" or mode == "worktree" then args[#args + 1] = "--persistent" end
+  if mode == "worktree" then args[#args + 1] = "--worktree" end
+  if cwd then
+    args[#args + 1] = "--cwd"
+    args[#args + 1] = cwd
+  end
+  args[#args + 1] = "--"
+  args[#args + 1] = prompt
+
+  local out, cli_err = run_cli(args, 20)
+  if cli_err then error(cli_err, 0) end
+  return { status = "spawned", agent = agent, message = (out or ""):gsub("%s+$", "") }
+end
+
+rex.action{
+  name = "rex_agents_spawn",
+  title = "Spawn Rex Agent…",
+  description = "Pick an agent (claude, codex, agy, pi) and launch it in a minimized drawer",
+  category = "Agents",
+  keywords = "rex agents spawn new claude codex agy pi",
+  run = spawn_worker,
+}
+
 rex.action{
   name = "rex_agents_toggle_drawer",
   title = "Toggle Agent Drawer",

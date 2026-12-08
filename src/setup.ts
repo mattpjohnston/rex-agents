@@ -211,14 +211,14 @@ export function formatSetupGuide(repoRoot: string): string {
     `   node ${quotedBin} setup --apply`,
     "",
     "2. Register MCP server in Claude Code:",
-    `   claude mcp add rex-agents -- node ${quotedBin} mcp`,
+    `   claude mcp add --scope user rex-agents -- node ${quotedBin} mcp`,
     "",
     "3. Register MCP server in Codex:",
     `   codex mcp add rex-agents -- node ${quotedBin} mcp`,
     "",
     "4. Register MCP server in Antigravity:",
-    `   agy mcp add rex-agents -- node ${quotedBin} mcp`,
-    "   Or add to ~/.gemini/config/mcp_config.json:",
+    `   agy mcp add rex-agents node ${quotedBin} mcp`,
+    "   Or add to ~/.gemini/config/mcp_config.json (and ~/.pi/agent/mcp.json for Pi):",
     agyMcpSnippet
       .split("\n")
       .map((line) => `   ${line}`)

@@ -558,13 +558,13 @@ describe("setup helper", () => {
   it("formats setup guide with Claude, Codex, Antigravity, and Rex snippets", () => {
     const guide = formatSetupGuide("/Users/example/rex-agents");
     expect(guide).toContain(
-      "claude mcp add rex-agents -- node /Users/example/rex-agents/bin/rex-agents.mjs mcp",
+      "claude mcp add --scope user rex-agents -- node /Users/example/rex-agents/bin/rex-agents.mjs mcp",
     );
     expect(guide).toContain(
       "codex mcp add rex-agents -- node /Users/example/rex-agents/bin/rex-agents.mjs mcp",
     );
     expect(guide).toContain(
-      "agy mcp add rex-agents -- node /Users/example/rex-agents/bin/rex-agents.mjs mcp",
+      "agy mcp add rex-agents node /Users/example/rex-agents/bin/rex-agents.mjs mcp",
     );
     expect(guide).toContain("mcp_config.json");
     expect(guide).toContain('dofile("/Users/example/rex-agents/rex/agents.lua")');

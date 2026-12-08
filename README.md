@@ -40,9 +40,9 @@ node bin/rex-agents.mjs setup --apply
 Register the stdio MCP server in whichever CLIs you use as parents:
 
 ```sh
-claude mcp add rex-agents -- node /path/to/rex-agents/bin/rex-agents.mjs mcp
+claude mcp add --scope user rex-agents -- node /path/to/rex-agents/bin/rex-agents.mjs mcp
 codex mcp add rex-agents -- node /path/to/rex-agents/bin/rex-agents.mjs mcp
-agy mcp add rex-agents -- node /path/to/rex-agents/bin/rex-agents.mjs mcp
+agy mcp add rex-agents node /path/to/rex-agents/bin/rex-agents.mjs mcp
 ```
 
 Load the Rex Lua controls in `~/.config/rex/init.lua` and run `rex config reload`:
@@ -55,6 +55,15 @@ rex.bind("ctrl+shift+l", "rex_agents_cycle_layout")
 rex.bind("ctrl+shift+t", "rex_agents_takeover")
 rex.bind("ctrl+shift+b", "rex_agents_jump_parent")
 rex.bind("ctrl+shift+n", "rex_agents_next_waiting")
+
+rex.bind("ctrl+shift+g", "client.mode.enter", { name = "agents", once = true })
+rex.bind("agents/d", "rex_agents_toggle_drawer")
+rex.bind("agents/a", "rex_agents_picker")
+rex.bind("agents/s", "rex_agents_spawn")
+rex.bind("agents/l", "rex_agents_cycle_layout")
+rex.bind("agents/t", "rex_agents_takeover")
+rex.bind("agents/b", "rex_agents_jump_parent")
+rex.bind("agents/n", "rex_agents_next_waiting")
 ```
 
 ## MCP tools
