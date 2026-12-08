@@ -103,10 +103,6 @@ export const WorkerRecordSchema = Type.Object({
   parentWindowId: Type.Union([Type.String(), Type.Null()]),
   parentBlockId: Type.Union([Type.String(), Type.Null()]),
   parentWorkerId: Type.Union([Type.String(), Type.Null()]),
-  parentName: Type.Optional(Type.Union([Type.String(), Type.Null()])),
-  parentAgent: Type.Optional(Type.Union([AgentKind, Type.Null()])),
-  parentThreadId: Type.Optional(Type.Union([Type.String(), Type.Null()])),
-  notifyParent: Type.Optional(Type.Boolean()),
   host: Type.Optional(Type.Union([Type.String(), Type.Null()])),
   depth: Type.Integer({ minimum: 1 }),
   rex: Type.Union([RexLocationSchema, Type.Null()]),
@@ -150,17 +146,6 @@ export const TurnResultSchema = Type.Object({
 });
 export type TurnResult = Static<typeof TurnResultSchema>;
 
-export const AgentMessageSchema = Type.Object({
-  version: Type.Literal(1),
-  id: Type.String(),
-  from: Type.String(),
-  to: Type.String(),
-  body: Type.String(),
-  sessionId: Type.Union([Type.String(), Type.Null()]),
-  createdAt: Type.Number(),
-});
-export type AgentMessage = Static<typeof AgentMessageSchema>;
-
 export const ConfigSchema = Type.Object(
   {
     maxConcurrent: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })),
@@ -169,7 +154,6 @@ export const ConfigSchema = Type.Object(
     startMinimized: Type.Optional(Type.Boolean()),
     keepOpen: Type.Optional(Type.Boolean()),
     keepWorkersForDays: Type.Optional(Type.Integer({ minimum: 1, maximum: 365 })),
-    autoNotifyParent: Type.Optional(Type.Boolean()),
   },
   { additionalProperties: false },
 );
@@ -183,7 +167,6 @@ export const DEFAULT_CONFIG: Config = {
   startMinimized: true,
   keepOpen: false,
   keepWorkersForDays: 30,
-  autoNotifyParent: true,
 };
 
 export function parseSchema<T extends TSchema>(schema: T, value: unknown): Static<T> {

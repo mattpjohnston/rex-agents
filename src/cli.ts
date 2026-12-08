@@ -1,12 +1,5 @@
 import { handleStopHook, type HookKind } from "./hook.ts";
 import { runMcpServer } from "./mcp.ts";
-import {
-  defaultIdentity,
-  defaultSessionId,
-  formatMessages,
-  readAgentInbox,
-  sendAgentMessage,
-} from "./messages.ts";
 import { listRexHosts } from "./rex.ts";
 import {
   cancelWorker,
@@ -136,7 +129,7 @@ function usage(): string {
     "  run <agent> <task...>                Spawn an agent worker (claude|codex|pi|agy)",
     "    --name <name> --persistent --access <write|inspect|read> --layout <drawer|split|tab>",
     "    --visible --worktree --bg --keep-open --model <m> --effort <level>",
-    "    --continue <worker> --cwd <dir> --timeout <sec> --host <label> --no-notify --json",
+    "    --continue <worker> --cwd <dir> --timeout <sec> --host <label> --json",
     "  hosts                                List configured remote Rex hosts (--json)",
     "  send <worker> <message...>           Send follow-up prompt (--bg --timeout <sec> --json)",
     "  list                                 List workers (--all --session <id> --json)",
@@ -146,8 +139,6 @@ function usage(): string {
     "  close <worker>                       Close a worker and clean up (--json)",
     "  takeover <worker>                    Claim a worker pane for manual control (--json)",
     "  layout <worker> <drawer|split|tab>   Move worker layout (--focus --json)",
-    "  message send <to> <body...>          Send agent message (--from <sender> --json)",
-    "  message inbox                        Read agent inbox (--reader <r> --peek --all --json)",
     "  hook <claude-stop|codex-stop|agy-stop>  Handle Stop hook stdin (always exits 0)",
     "  setup                                Print setup guide (--apply --dry-run --json)",
   ].join("\n");
@@ -180,7 +171,7 @@ export async function main(argv: string[]): Promise<void> {
           "timeout",
           "host",
         ]),
-        new Set(["persistent", "visible", "worktree", "bg", "keep-open", "no-notify", "json"]),
+        new Set(["persistent", "visible", "worktree", "bg", "keep-open", "json"]),
       );
       const [rawAgent, ...taskParts] = positionals;
       const task = taskParts.join(" ").trim();
@@ -214,7 +205,6 @@ export async function main(argv: string[]): Promise<void> {
         ...(continueFrom !== undefined ? { continueFrom } : {}),
         ...(cwd !== undefined ? { cwd } : {}),
         ...(host !== undefined ? { host } : {}),
-        ...(boolFlag(flags, "no-notify") ? { notifyParent: false } : {}),
         ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
       });
 
@@ -358,40 +348,6 @@ export async function main(argv: string[]): Promise<void> {
       if (boolFlag(flags, "json")) printJson(updated);
       else printLine(`Moved ${updated.name} (${updated.id}) to ${updated.layout}.`);
       return;
-    }
-
-    case "message": {
-      const [subcommand, ...subRest] = rest;
-      if (subcommand === "send") {
-        const { flags, positionals } = parseArgs(subRest, new Set(["from"]), new Set(["json"]));
-        const [to, ...bodyParts] = positionals;
-        const body = bodyParts.join(" ").trim();
-        if (!to || !body) {
-          throw new Error("Usage: rex-agents message send <to> <body...>");
-        }
-        const msg = await sendAgentMessage({
-          from: stringFlag(flags, "from") ?? defaultIdentity(),
-          to,
-          body,
-          sessionId: defaultSessionId(),
-        });
-        if (boolFlag(flags, "json")) printJson(msg);
-        else printLine(`Sent ${msg.id}: ${msg.from} -> ${msg.to}`);
-        return;
-      }
-      if (subcommand === "inbox") {
-        const { flags } = parseArgs(subRest, new Set(["reader"]), new Set(["peek", "all", "json"]));
-        const messages = await readAgentInbox({
-          reader: stringFlag(flags, "reader") ?? defaultIdentity(),
-          sessionId: defaultSessionId(),
-          markRead: !boolFlag(flags, "peek"),
-          includeAll: boolFlag(flags, "all"),
-        });
-        if (boolFlag(flags, "json")) printJson(messages);
-        else printLine(formatMessages(messages) || "Inbox empty.");
-        return;
-      }
-      throw new Error("Usage: rex-agents message <send|inbox> ...");
     }
 
     case "hook": {

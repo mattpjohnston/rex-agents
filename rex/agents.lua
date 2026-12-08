@@ -1,5 +1,3 @@
-local WATCHER_LABEL = "rex-agents-watcher"
-
 local function resolve_repo_dir()
   if debug and debug.getinfo then
     local info = debug.getinfo(1, "S")
@@ -24,24 +22,6 @@ local function resolve_cli_bin()
     end
   end
   return "rex-agents"
-end
-
-local function resolve_watcher_script()
-  local override = os.getenv("REX_AGENTS_WATCHER")
-  if override and override ~= "" then return override end
-  if REPO_DIR then
-    local candidate = REPO_DIR .. "/rex/watcher.lua"
-    local fh = io.open(candidate, "r")
-    if fh then
-      fh:close()
-      return candidate
-    end
-  end
-  local home = os.getenv("HOME")
-  if home and home ~= "" then
-    return home .. "/Code/rex-agents/rex/watcher.lua"
-  end
-  return nil
 end
 
 local CLI_BIN = resolve_cli_bin()
@@ -624,79 +604,6 @@ local function spawn_worker(ctx)
   return { status = "spawned", agent = agent, message = (out or ""):gsub("%s+$", "") }
 end
 
-local function toggle_watcher(ctx)
-  local listed, list_err = rex.call("session.list", {})
-  if not listed then error("Toggle watcher: " .. tostring(list_err), 0) end
-  local sessions = listed.sessions or {}
-  if #sessions == 0 then return { status = "no_session" } end
-
-  local closed_id = nil
-  for _, s in ipairs(sessions) do
-    local bl = rex.call("session.list_blocks", { session_id = s.session_id })
-    for _, blk in ipairs((bl and bl.blocks) or {}) do
-      if blk.label == WATCHER_LABEL and blk.block_id then
-        local ok, close_err = rex.call("block.close", {
-          session_id = s.session_id,
-          block_id = blk.block_id,
-        })
-        if not ok then error("Stop watcher: " .. tostring(close_err), 0) end
-        if not closed_id then closed_id = blk.block_id end
-      end
-    end
-  end
-  if closed_id then
-    return { status = "stopped", blockId = closed_id }
-  end
-
-  local watcher_path = resolve_watcher_script()
-  local fh = watcher_path and io.open(watcher_path, "r") or nil
-  if not fh then
-    error("Watcher script not found: " .. tostring(watcher_path), 0)
-  end
-  fh:close()
-
-  local session_id = (ctx and ctx.session_id) or rex.session_id or sessions[1].session_id
-  local block_opts = {
-    command = { "rex", "do", watcher_path, "--all" },
-    exit = { on_completion = true },
-  }
-
-  local created = rex.call("session.new_block", {
-    session_id = session_id,
-    flavor = "com.superlogical.terminal.shell",
-    label = WATCHER_LABEL,
-    options = block_opts,
-  })
-  if created and created.block_id then
-    return { status = "started", blockId = created.block_id, sessionId = session_id }
-  end
-
-  local win, win_err = rex.call("session.new_window", {
-    session_id = session_id,
-    focus = false,
-    window_label = WATCHER_LABEL,
-    layout = {
-      block = {
-        flavor = "com.superlogical.terminal.shell",
-        label = WATCHER_LABEL,
-        options = block_opts,
-      },
-    },
-  })
-  local block_id = win and win.block_ids and win.block_ids[1] or nil
-  if not block_id then
-    error("Start watcher: " .. tostring(win_err or "failed to create watcher block"), 0)
-  end
-
-  pcall(rex.call, "session.detach_block", { session_id = session_id, block_id = block_id })
-  pcall(rex.call, "session.set_block_label", {
-    session_id = session_id,
-    block_id = block_id,
-    label = WATCHER_LABEL,
-  })
-  return { status = "started", blockId = block_id, sessionId = session_id }
-end
-
 rex.action{
   name = "rex_agents_spawn",
   title = "Spawn Rex Agent…",
@@ -758,13 +665,4 @@ rex.action{
   category = "Agents",
   keywords = "rex agents waiting blocked next",
   run = next_waiting,
-}
-
-rex.action{
-  name = "rex_agents_watcher",
-  title = "Toggle Live Agent Watcher",
-  description = "Start or stop the detached Rex event watcher for live status labels and notifications",
-  category = "Agents",
-  keywords = "rex agents watcher live status notifications toggle",
-  run = toggle_watcher,
 }

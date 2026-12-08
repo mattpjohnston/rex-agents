@@ -5,14 +5,12 @@ import { realpath, rm, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ADAPTERS, buildAdapterLaunch, findExecutable } from "./adapters.ts";
-import { notifyParentCompletion } from "./hook.ts";
 import {
   closeWorkerPaneIfUnfocused,
   openWorkerPane,
   switchWorkerLayout,
   workerPaneLabel,
 } from "./layout.ts";
-import { defaultIdentity, defaultSessionId, formatMessages, readAgentInbox } from "./messages.ts";
 import {
   closeBlock,
   ensureRemoteSession,
@@ -50,7 +48,6 @@ import {
   isTerminalStatus,
   type AccessMode,
   type AgentKind,
-  type AgentMessage,
   type EffortLevel,
   type LayoutMode,
   type RexLocation,
@@ -80,13 +77,11 @@ export interface DelegateInput {
   cwd?: string;
   timeoutSeconds?: number;
   host?: string;
-  notifyParent?: boolean;
 }
 
 export interface TurnOutcomeReport {
   worker: WorkerRecord;
   result: TurnResult | null;
-  inbox: AgentMessage[];
   formatted: string;
 }
 
@@ -103,21 +98,6 @@ function defaultRexAgentsBin(): string {
   const override = process.env.REX_AGENTS_BIN?.trim();
   if (override) return override;
   return fileURLToPath(new URL("../bin/rex-agents.mjs", import.meta.url));
-}
-
-function detectParentAgent(): {
-  parentAgent: AgentKind | null;
-  parentThreadId: string | null;
-} {
-  const codexThread = process.env.CODEX_THREAD_ID?.trim();
-  if (codexThread) return { parentAgent: "codex", parentThreadId: codexThread };
-  const agyConv = process.env.ANTIGRAVITY_CONVERSATION_ID?.trim();
-  if (agyConv) return { parentAgent: "agy", parentThreadId: agyConv };
-  const claudeSess = process.env.CLAUDE_SESSION_ID?.trim();
-  if (claudeSess) return { parentAgent: "claude", parentThreadId: claudeSess };
-  const piSess = process.env.PI_SESSION_ID?.trim();
-  if (piSess) return { parentAgent: "pi", parentThreadId: piSess };
-  return { parentAgent: null, parentThreadId: null };
 }
 
 function execCommand(command: string, args: string[], cwd?: string): Promise<string> {
@@ -242,11 +222,7 @@ export function formatWorkerInspection(data: WorkerInspection): string {
   return lines.join("\n");
 }
 
-function formatWorkerReport(
-  worker: WorkerRecord,
-  result?: TurnResult | null,
-  inbox?: readonly AgentMessage[],
-): string {
+function formatWorkerReport(worker: WorkerRecord, result?: TurnResult | null): string {
   const lines: string[] = [];
   lines.push(
     `[${worker.name}] (${worker.agent}, ${worker.lifecycle}, ${worker.status}) id=${worker.id.slice(0, 12)}`,
@@ -286,11 +262,6 @@ function formatWorkerReport(
       lines.push("");
       lines.push(body);
     }
-  }
-  if (inbox && inbox.length > 0) {
-    lines.push("");
-    lines.push(`inbox (${inbox.length}):`);
-    lines.push(formatMessages(inbox));
   }
   return lines.join("\n");
 }
@@ -353,10 +324,7 @@ async function settleRemoteTurn(
     transcriptPath: null,
     finishedAt: Date.now(),
   };
-  const written = await writeTurnResultOnce(synthetic);
-  if (written) {
-    await notifyParentCompletion(worker, synthetic);
-  }
+  await writeTurnResultOnce(synthetic);
   const saved = (await readTurnResult(worker.id, seq)) ?? synthetic;
   const finalized = await finalizeTurn({ ...worker, rex: location }, saved);
   return { worker: finalized, result: saved };
@@ -562,10 +530,7 @@ async function reconcileWorker(worker: WorkerRecord): Promise<WorkerRecord> {
         transcriptPath: null,
         finishedAt: now,
       };
-      const written = await writeTurnResultOnce(remoteResult);
-      if (written) {
-        await notifyParentCompletion(current, remoteResult);
-      }
+      await writeTurnResultOnce(remoteResult);
       const saved = (await readTurnResult(current.id, current.turnSeq)) ?? remoteResult;
       const finalized = await finalizeTurn({ ...current, rex: obs.location }, saved);
       if (finalized.lifecycle === "persistent") {
@@ -901,19 +866,11 @@ async function waitForWorkerTurn(
   });
 }
 
-async function buildReport(
-  worker: WorkerRecord,
-  result: TurnResult | null,
-): Promise<TurnOutcomeReport> {
-  const inbox = await readAgentInbox({
-    reader: defaultIdentity(),
-    sessionId: worker.parentSessionId,
-  }).catch(() => []);
+function buildReport(worker: WorkerRecord, result: TurnResult | null): TurnOutcomeReport {
   return {
     worker,
     result,
-    inbox,
-    formatted: formatWorkerReport(worker, result, inbox),
+    formatted: formatWorkerReport(worker, result),
   };
 }
 
@@ -943,7 +900,7 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
   let parentBlockId: string | null;
   if (host) {
     targetSessionId = await ensureRemoteSession(host);
-    parentSessionId = defaultSessionId();
+    parentSessionId = process.env.REX_SESSION?.trim() || null;
     parentWindowId = null;
     parentBlockId = null;
   } else {
@@ -1033,9 +990,6 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
   await writeTurnPointer(id, { seq: 1, startedAt: now, promptFile });
 
   const parentWorkerId = process.env.REX_AGENT_RUN_ID?.trim() || null;
-  const parentName = defaultIdentity();
-  const { parentAgent, parentThreadId } = detectParentAgent();
-  const notifyParent = input.notifyParent ?? config.autoNotifyParent;
 
   const initialRecord: WorkerRecord = {
     version: 1,
@@ -1055,10 +1009,6 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
     parentWindowId,
     parentBlockId,
     parentWorkerId,
-    parentName,
-    parentAgent,
-    parentThreadId,
-    notifyParent,
     ...(host ? { host } : {}),
     depth,
     rex: null,
@@ -1293,7 +1243,7 @@ export async function waitForWorkers(
   const outcomes = await Promise.all(
     targets.map((w) => waitForWorkerTurn(w, w.turnSeq, options?.timeoutSeconds)),
   );
-  return Promise.all(outcomes.map((outcome) => buildReport(outcome.worker, outcome.result)));
+  return outcomes.map((outcome) => buildReport(outcome.worker, outcome.result));
 }
 
 export async function listSessionWorkers(options?: {

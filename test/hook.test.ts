@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,24 +9,13 @@ import piReporter, {
   type PiExtensionContext,
   type PiSessionShutdownEvent,
 } from "../src/pi-reporter.ts";
-import {
-  listMessages,
-  markTakenOver,
-  readTurnResult,
-  writeTurnPointer,
-  writeWorker,
-} from "../src/store.ts";
+import { markTakenOver, readTurnResult, writeTurnPointer, writeWorker } from "../src/store.ts";
 import type { WorkerRecord } from "../src/types.ts";
 
 let tempDir: string;
 let stateDirPath: string;
 const savedEnv: Record<string, string | undefined> = {};
-const ENV_KEYS = [
-  "REX_AGENTS_STATE_DIR",
-  "REX_AGENT_RUN_ID",
-  "REX_AGENT_LIFECYCLE",
-  "REX_AGENTS_CODEX",
-] as const;
+const ENV_KEYS = ["REX_AGENTS_STATE_DIR", "REX_AGENT_RUN_ID", "REX_AGENT_LIFECYCLE"] as const;
 
 const WORKER_ID = "0123456789abcdef0123";
 
@@ -75,7 +64,6 @@ beforeEach(async () => {
   process.env.REX_AGENTS_STATE_DIR = stateDirPath;
   delete process.env.REX_AGENT_RUN_ID;
   delete process.env.REX_AGENT_LIFECYCLE;
-  delete process.env.REX_AGENTS_CODEX;
 });
 
 afterEach(async () => {
@@ -354,107 +342,6 @@ describe("handleStopHook", () => {
     expect(res).toEqual({ written: true });
     expect((await readTurnResult(WORKER_ID, 1))?.assistantText).toBe("");
   });
-
-  it("posts completion to parent inbox and wakes codex parent when notifyParent is true, skipping codex queue when false", async () => {
-    const queueLog = join(tempDir, "codex-wakeup.json");
-    const fakeCodex = join(tempDir, "fake-codex.mjs");
-    await writeFile(
-      fakeCodex,
-      `#!/usr/bin/env node
-import { appendFileSync } from "node:fs";
-appendFileSync(${JSON.stringify(queueLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");
-`,
-      "utf8",
-    );
-    await chmod(fakeCodex, 0o755);
-
-    await writeWorker(
-      makeWorkerRecord({
-        name: "audit-worker",
-        agent: "claude",
-        parentName: "chief",
-        parentAgent: "codex",
-        parentThreadId: "thread-chief-42",
-        parentSessionId: "sess-chief",
-        notifyParent: true,
-        turnSeq: 1,
-      }),
-    );
-
-    const longReply = `${"A".repeat(260)} trailing`;
-    const first = await handleStopHook(
-      "claude-stop",
-      JSON.stringify({ last_assistant_message: longReply }),
-      { REX_AGENT_RUN_ID: WORKER_ID, REX_AGENTS_CODEX: fakeCodex },
-    );
-    expect(first).toEqual({ written: true });
-
-    const messages = await listMessages();
-    expect(messages).toHaveLength(1);
-    expect(messages[0]).toMatchObject({
-      from: "audit-worker",
-      to: "chief",
-      sessionId: "sess-chief",
-    });
-    expect(messages[0]?.body).toBe(`[turn 1 completed] ${"A".repeat(240)}`);
-
-    const wakeupLines = (await readFile(queueLog, "utf8")).trim().split("\n");
-    expect(wakeupLines).toHaveLength(1);
-    const wakeupArgs = JSON.parse(wakeupLines[0] ?? "[]") as string[];
-    expect(wakeupArgs.slice(0, 4)).toEqual(["queue", "--thread", "thread-chief-42", "--message"]);
-    expect(wakeupArgs[4]).toBe(
-      `[rex-agents] Worker audit-worker (claude) finished turn 1 (completed): ${"A".repeat(240)}`,
-    );
-
-    const silentId = "fedcba9876543210fedc";
-    await writeWorker(
-      makeWorkerRecord({
-        id: silentId,
-        name: "silent-worker",
-        agent: "codex",
-        parentName: "chief",
-        parentAgent: "codex",
-        parentThreadId: "thread-chief-42",
-        parentSessionId: "sess-chief",
-        notifyParent: false,
-        turnSeq: 1,
-      }),
-    );
-    const silentRes = await handleStopHook(
-      "codex-stop",
-      JSON.stringify({ last_assistant_message: "Quietly finished" }),
-      { REX_AGENT_RUN_ID: silentId, REX_AGENTS_CODEX: fakeCodex },
-    );
-    expect(silentRes).toEqual({ written: true });
-
-    const allMessages = await listMessages();
-    expect(allMessages).toHaveLength(2);
-    expect(allMessages[1]).toMatchObject({
-      from: "silent-worker",
-      to: "chief",
-      body: "[turn 1 completed] Quietly finished",
-    });
-    const afterSilentLines = (await readFile(queueLog, "utf8")).trim().split("\n");
-    expect(afterSilentLines).toHaveLength(1);
-
-    const resilientId = "112233445566778899aa";
-    await writeWorker(
-      makeWorkerRecord({
-        id: resilientId,
-        name: "resilient-worker",
-        agent: "claude",
-        parentAgent: "codex",
-        parentThreadId: "thread-missing",
-        notifyParent: true,
-      }),
-    );
-    await expect(
-      handleStopHook("claude-stop", JSON.stringify({ last_assistant_message: "Still ok" }), {
-        REX_AGENT_RUN_ID: resilientId,
-        REX_AGENTS_CODEX: join(tempDir, "does-not-exist"),
-      }),
-    ).resolves.toEqual({ written: true });
-  });
 });
 
 describe("pi-reporter extension", () => {
@@ -561,14 +448,6 @@ describe("pi-reporter extension", () => {
 
     await mock.emitShutdown({ type: "session_shutdown", reason: "quit" }, ctx);
     expect((await readTurnResult(WORKER_ID, 2))?.outcome).toBe("completed");
-
-    const inbox = await listMessages();
-    expect(inbox).toHaveLength(1);
-    expect(inbox[0]).toMatchObject({
-      from: "test-worker",
-      to: "coordinator",
-      body: "[turn 2 completed] All done.",
-    });
   });
 
   it("keeps persistent workers alive on agent_settled and writes failed on un-settled quit", async () => {

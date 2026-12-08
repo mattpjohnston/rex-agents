@@ -12,7 +12,6 @@ import {
   workerPaneLabel,
 } from "../src/layout.ts";
 import { runMcpServer, type JsonRpcResponse } from "../src/mcp.ts";
-import { sendAgentMessage } from "../src/messages.ts";
 import { listRexHosts } from "../src/rex.ts";
 import {
   cancelWorker,
@@ -27,7 +26,7 @@ import {
   takeoverWorker,
   waitForWorkers,
 } from "../src/runtime.ts";
-import { listMessages, readTurnPointer, readWorker } from "../src/store.ts";
+import { readTurnPointer, readWorker } from "../src/store.ts";
 
 function git(cwd: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -745,12 +744,7 @@ describe("layout and runtime", () => {
       "REX_AGENTS_CODEX",
       "REX_AGENTS_PI",
       "REX_AGENT_DEPTH",
-      "REX_AGENT_NAME",
       "REX_SESSION",
-      "CODEX_THREAD_ID",
-      "ANTIGRAVITY_CONVERSATION_ID",
-      "CLAUDE_SESSION_ID",
-      "PI_SESSION_ID",
       "FAKE_REX_STATE",
       "FAKE_REX_TMP",
       "FAKE_AGENT_MODE",
@@ -768,12 +762,7 @@ describe("layout and runtime", () => {
     process.env.FAKE_REX_STATE = stateFile;
     process.env.FAKE_REX_TMP = rexTmp;
     delete process.env.REX_AGENT_DEPTH;
-    delete process.env.REX_AGENT_NAME;
     delete process.env.REX_SESSION;
-    delete process.env.CODEX_THREAD_ID;
-    delete process.env.ANTIGRAVITY_CONVERSATION_ID;
-    delete process.env.CLAUDE_SESSION_ID;
-    delete process.env.PI_SESSION_ID;
     delete process.env.FAKE_AGENT_MODE;
     delete process.env.FAKE_AGENT_QUEUE_LOG;
   });
@@ -903,14 +892,7 @@ describe("layout and runtime", () => {
     expect(narrow.actualLayout).toBe("tab");
   });
 
-  it("delegates an ephemeral worker, collects inbox, cleans worktree, and closes unfocused pane", async () => {
-    await sendAgentMessage({
-      from: "peer-1",
-      to: "coordinator",
-      body: "heads up from peer",
-      sessionId: "sess-main",
-    });
-
+  it("delegates an ephemeral worker, cleans worktree, and closes unfocused pane", async () => {
     const report = await delegateWorker({
       agent: "claude",
       name: "Auth Check",
@@ -924,8 +906,6 @@ describe("layout and runtime", () => {
     expect(report.worker.rex).toBeNull();
     expect(report.worker.worktree?.removedAt).toBeTypeOf("number");
     expect(report.result?.assistantText).toContain("completed: audit auth flow");
-    expect(report.inbox.length).toBe(1);
-    expect(report.formatted).toContain("heads up from peer");
   });
 
   it("preserves dirty worktree and keeps focused pane open with done label", async () => {
@@ -1131,7 +1111,7 @@ describe("layout and runtime", () => {
     expect((await readWorker(bg2.worker.id)).status).toBe("cancelled");
   });
 
-  it("lists remote Rex hosts, offloads work over -S <host> without local REX_SESSION, and records parent metadata", async () => {
+  it("lists remote Rex hosts and offloads work over -S <host> without local REX_SESSION", async () => {
     const s = await readRexState();
     s.hosts = [
       { id: "host-fedora", label: "Fedora", endpoints: ["ssh://fedora:22"] },
@@ -1157,25 +1137,17 @@ describe("layout and runtime", () => {
       }),
     ).rejects.toThrow("worktree: true is only supported on the local host");
 
-    process.env.REX_AGENT_NAME = "chief";
-    process.env.CODEX_THREAD_ID = "thread-chief-123";
-
     const report = await delegateWorker({
       agent: "claude",
       name: "fedora-build",
       task: "run remote test suite",
       host: "Fedora",
       cwd: "/home/matt/app",
-      notifyParent: false,
     });
 
     expect(report.worker.host).toBe("Fedora");
     expect(report.worker.layout).toBe("tab");
     expect(report.worker.cwd).toBe("/home/matt/app");
-    expect(report.worker.parentName).toBe("chief");
-    expect(report.worker.parentAgent).toBe("codex");
-    expect(report.worker.parentThreadId).toBe("thread-chief-123");
-    expect(report.worker.notifyParent).toBe(false);
     expect(report.worker.status).toBe("completed");
     expect(report.result?.outcome).toBe("completed");
     expect(report.result?.assistantText).toContain("All 42 tests green");
@@ -1220,9 +1192,6 @@ describe("layout and runtime", () => {
     expect(layoutPayload?.cwd).toBeUndefined();
     expect(layoutPayload?.path_prepend).toBeUndefined();
 
-    const inboxMessages = await listMessages();
-    expect(inboxMessages.some((m) => m.from === "fedora-build" && m.to === "chief")).toBe(true);
-
     const s2 = await readRexState();
     s2.remoteMode = "exit";
     s2.remoteCapture = "remote exit output";
@@ -1233,7 +1202,6 @@ describe("layout and runtime", () => {
       name: "fedora-exit",
       task: "quick check",
       host: "Fedora",
-      notifyParent: false,
     });
     expect(exitReport.worker.status).toBe("completed");
     expect(exitReport.result?.assistantText).toContain("remote exit output");
@@ -1301,7 +1269,6 @@ describe("layout and runtime", () => {
       name: "fedora-fast",
       task: "quick remote turn",
       host: "Fedora",
-      notifyParent: false,
       timeoutSeconds: 1,
     });
 
@@ -1315,7 +1282,6 @@ describe("layout and runtime", () => {
       task: "quick reconcile",
       host: "Fedora",
       background: true,
-      notifyParent: false,
     });
     expect(bg.worker.status).toBe("working");
     const reconciled = await listSessionWorkers();

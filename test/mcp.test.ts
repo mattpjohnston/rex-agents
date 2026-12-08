@@ -11,7 +11,7 @@ import {
   type McpDeps,
 } from "../src/mcp.ts";
 import { applyHooksSetup, formatSetupGuide } from "../src/setup.ts";
-import type { AgentMessage, TurnResult, WorkerRecord } from "../src/types.ts";
+import type { TurnResult, WorkerRecord } from "../src/types.ts";
 
 function makeWorker(overrides: Partial<WorkerRecord> = {}): WorkerRecord {
   const now = 1_700_000_000_000;
@@ -160,7 +160,6 @@ describe("MCP stdio JSON-RPC server", () => {
       "rex_delegate",
       "rex_worker_send",
       "rex_worker_control",
-      "rex_message",
     ]);
     for (const tool of tools) {
       expect(tool.inputSchema.type).toBe("object");
@@ -168,33 +167,24 @@ describe("MCP stdio JSON-RPC server", () => {
     }
   });
 
-  it("dispatches all 4 tools with defaults and returns text content", async () => {
+  it("dispatches all 3 tools with defaults and returns text content", async () => {
     const calls: Array<{ fn: string; args: unknown }> = [];
     const worker = makeWorker({
       worktree: { path: "/tmp/wt", branch: "rex/test", base: "main", repository: "/tmp/repo" },
     });
-    const message: AgentMessage = {
-      version: 1,
-      id: "msg0001",
-      from: "coordinator",
-      to: "worker-1",
-      body: "ping",
-      sessionId: null,
-      createdAt: 1_700_000_002_000,
-    };
 
     const fakeDeps: McpDeps = {
       delegateWorker: async (input) => {
         calls.push({ fn: "delegateWorker", args: input });
-        return { worker, result: makeTurnResult(), inbox: [], formatted: "Delegated OK" };
+        return { worker, result: makeTurnResult(), formatted: "Delegated OK" };
       },
       sendToWorker: async (query, body, options) => {
         calls.push({ fn: "sendToWorker", args: { query, body, options } });
-        return { worker, result: makeTurnResult(), inbox: [], formatted: "Follow-up OK" };
+        return { worker, result: makeTurnResult(), formatted: "Follow-up OK" };
       },
       waitForWorkers: async (queries, options) => {
         calls.push({ fn: "waitForWorkers", args: { queries, options } });
-        return [{ worker, result: makeTurnResult(), inbox: [], formatted: "Wait OK" }];
+        return [{ worker, result: makeTurnResult(), formatted: "Wait OK" }];
       },
       listRexHosts: async () => {
         calls.push({ fn: "listRexHosts", args: null });
@@ -225,15 +215,6 @@ describe("MCP stdio JSON-RPC server", () => {
         calls.push({ fn: "changeWorkerLayout", args: { query, layout, options } });
         return makeWorker({ layout });
       },
-      sendAgentMessage: async (input) => {
-        calls.push({ fn: "sendAgentMessage", args: input });
-        return message;
-      },
-      readAgentInbox: async (options) => {
-        calls.push({ fn: "readAgentInbox", args: options });
-        return [message];
-      },
-      formatMessages: (msgs) => msgs.map((m) => `${m.from}->${m.to}: ${m.body}`).join("\n"),
     };
 
     const requests = [
@@ -305,8 +286,8 @@ describe("MCP stdio JSON-RPC server", () => {
         id: 9,
         method: "tools/call",
         params: {
-          name: "rex_message",
-          arguments: { operation: "send", from: "coordinator", to: "worker-1", body: "ping" },
+          name: "rex_worker_control",
+          arguments: { operation: "hosts" },
         },
       },
       {
@@ -314,30 +295,11 @@ describe("MCP stdio JSON-RPC server", () => {
         id: 10,
         method: "tools/call",
         params: {
-          name: "rex_message",
-          arguments: { operation: "inbox", from: "worker-1", markRead: false },
-        },
-      },
-      {
-        jsonrpc: "2.0",
-        id: 11,
-        method: "tools/call",
-        params: {
-          name: "rex_worker_control",
-          arguments: { operation: "hosts" },
-        },
-      },
-      {
-        jsonrpc: "2.0",
-        id: 12,
-        method: "tools/call",
-        params: {
           name: "rex_delegate",
           arguments: {
             agent: "codex",
             task: "Build on Linux",
             host: "Fedora",
-            notifyParent: false,
           },
         },
       },
@@ -348,7 +310,7 @@ describe("MCP stdio JSON-RPC server", () => {
       fakeDeps,
     );
 
-    expect(responses).toHaveLength(12);
+    expect(responses).toHaveLength(10);
     const byId = new Map<string | number | null, JsonRpcResponse>();
     for (const resp of responses) byId.set(resp.id, resp);
 
@@ -382,17 +344,14 @@ describe("MCP stdio JSON-RPC server", () => {
     expect(textOf(6)).toContain("layout=split");
     expect(textOf(7)).toContain("Cancelled worker");
     expect(textOf(8)).toContain("Closed worker");
-    expect(textOf(9)).toContain("Sent message msg0001");
-    expect(textOf(10)).toBe("coordinator->worker-1: ping");
-    expect(textOf(11)).toContain("Fedora [id=host-fedora] (ssh://fedora)");
-    expect(textOf(12)).toBe("Delegated OK");
+    expect(textOf(9)).toContain("Fedora [id=host-fedora] (ssh://fedora)");
+    expect(textOf(10)).toBe("Delegated OK");
     expect(calls.at(-1)).toEqual({
       fn: "delegateWorker",
       args: {
         agent: "codex",
         task: "Build on Linux",
         host: "Fedora",
-        notifyParent: false,
       },
     });
   });

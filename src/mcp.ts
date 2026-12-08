@@ -2,13 +2,6 @@ import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { Type, type Static, type TSchema } from "typebox";
 import { Value } from "typebox/value";
-import {
-  defaultIdentity,
-  defaultSessionId,
-  formatMessages,
-  readAgentInbox,
-  sendAgentMessage,
-} from "./messages.ts";
 import { listRexHosts, type RexHostInfo } from "./rex.ts";
 import {
   cancelWorker,
@@ -33,7 +26,6 @@ import {
   WorkerLifecycle,
   errorText,
   isRecord,
-  type AgentMessage,
   type WorkerRecord,
 } from "./types.ts";
 
@@ -103,19 +95,6 @@ export interface McpDeps {
     layout: LayoutMode,
     options?: { focus?: boolean },
   ) => Promise<WorkerRecord>;
-  sendAgentMessage: (input: {
-    from: string;
-    to: string;
-    body: string;
-    sessionId?: string | null;
-  }) => Promise<AgentMessage>;
-  readAgentInbox: (options: {
-    reader: string;
-    sessionId?: string | null;
-    markRead?: boolean;
-    includeAll?: boolean;
-  }) => Promise<AgentMessage[]>;
-  formatMessages: (messages: readonly AgentMessage[]) => string;
 }
 
 const RexDelegateSchema = Type.Object(
@@ -143,11 +122,6 @@ const RexDelegateSchema = Type.Object(
     timeoutSeconds: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),
     host: Type.Optional(
       Type.String({ minLength: 1, description: "Remote Rex host label to offload execution to" }),
-    ),
-    notifyParent: Type.Optional(
-      Type.Boolean({
-        description: "Notify/wake parent session when worker finishes a turn",
-      }),
     ),
   },
   { additionalProperties: false },
@@ -187,18 +161,6 @@ const RexWorkerControlSchema = Type.Object(
   { additionalProperties: false },
 );
 
-const RexMessageSchema = Type.Object(
-  {
-    operation: Type.Union([Type.Literal("send"), Type.Literal("inbox")]),
-    to: Type.Optional(Type.String({ minLength: 1 })),
-    body: Type.Optional(Type.String({ minLength: 1 })),
-    from: Type.Optional(Type.String({ minLength: 1 })),
-    markRead: Type.Optional(Type.Boolean()),
-    includeAll: Type.Optional(Type.Boolean()),
-  },
-  { additionalProperties: false },
-);
-
 const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "rex_delegate",
@@ -216,11 +178,6 @@ const MCP_TOOLS: readonly McpToolDefinition[] = [
     description:
       "List, wait on, inspect, cancel, close, change layout of Rex agent workers, or list remote Rex hosts.",
     inputSchema: RexWorkerControlSchema,
-  },
-  {
-    name: "rex_message",
-    description: "Send a message to another agent or read your agent inbox.",
-    inputSchema: RexMessageSchema,
   },
 ];
 
@@ -271,9 +228,6 @@ const DEFAULT_DEPS: McpDeps = {
   cancelWorker,
   closeWorker,
   changeWorkerLayout,
-  sendAgentMessage,
-  readAgentInbox,
-  formatMessages,
 };
 
 async function callTool(name: string, rawArgs: unknown, deps: McpDeps): Promise<McpToolResult> {
@@ -299,7 +253,6 @@ async function callTool(name: string, rawArgs: unknown, deps: McpDeps): Promise<
         ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
         ...(args.timeoutSeconds !== undefined ? { timeoutSeconds: args.timeoutSeconds } : {}),
         ...(args.host !== undefined ? { host: args.host } : {}),
-        ...(args.notifyParent !== undefined ? { notifyParent: args.notifyParent } : {}),
       };
       const report = await deps.delegateWorker(input);
       return textResult(report.formatted);
@@ -380,30 +333,6 @@ async function callTool(name: string, rawArgs: unknown, deps: McpDeps): Promise<
           return textResult(formatHostList(hosts));
         }
       }
-    }
-
-    case "rex_message": {
-      const args = validateArgs(RexMessageSchema, argsObj);
-      if (args.operation === "send") {
-        if (!args.to || !args.body) {
-          throw new InvalidParamsError("rex_message send requires 'to' and 'body'");
-        }
-        const message = await deps.sendAgentMessage({
-          from: args.from ?? defaultIdentity(),
-          to: args.to,
-          body: args.body,
-          sessionId: defaultSessionId(),
-        });
-        return textResult(`Sent message ${message.id} (${message.from} -> ${message.to}).`);
-      }
-      const messages = await deps.readAgentInbox({
-        reader: args.from ?? defaultIdentity(),
-        sessionId: defaultSessionId(),
-        ...(args.markRead !== undefined ? { markRead: args.markRead } : {}),
-        ...(args.includeAll !== undefined ? { includeAll: args.includeAll } : {}),
-      });
-      const formatted = deps.formatMessages(messages);
-      return textResult(formatted || "Inbox empty.");
     }
 
     default:

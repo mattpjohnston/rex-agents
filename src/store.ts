@@ -10,24 +10,20 @@ import {
   readFile,
   rename,
   rm,
-  stat,
   unlink,
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
-  AgentMessageSchema,
   ConfigSchema,
   DEFAULT_CONFIG,
   errnoCode,
-  isRecord,
   isTerminalStatus,
   parseSchema,
   TurnPointerSchema,
   TurnResultSchema,
   WorkerRecordSchema,
-  type AgentMessage,
   type Config,
   type TurnPointer,
   type TurnResult,
@@ -53,14 +49,6 @@ function configPath(): string {
 
 function workersDir(): string {
   return join(stateDir(), "workers");
-}
-
-function messagesDir(): string {
-  return join(stateDir(), "messages");
-}
-
-function cursorsDir(): string {
-  return join(stateDir(), "cursors");
 }
 
 function assertWorkerId(workerId: string): void {
@@ -206,54 +194,6 @@ export async function markTakenOver(workerId: string): Promise<"claimed" | "alre
   }
 }
 
-export async function appendMessage(message: AgentMessage): Promise<void> {
-  const dir = messagesDir();
-  await ensurePrivateDir(dir);
-  const stamp = String(message.createdAt).padStart(14, "0");
-  await atomicWriteJson(join(dir, `${stamp}-${message.id}.json`), message);
-}
-
-export async function listMessages(): Promise<AgentMessage[]> {
-  let entries: string[];
-  try {
-    entries = await readdir(messagesDir());
-  } catch (error) {
-    if (errnoCode(error) === "ENOENT") return [];
-    throw error;
-  }
-  entries.sort();
-  const loaded = await Promise.all(
-    entries
-      .filter((name) => name.endsWith(".json"))
-      .map(async (name): Promise<AgentMessage | null> => {
-        try {
-          const raw = await readJsonOrNull(join(messagesDir(), name));
-          return raw ? parseSchema(AgentMessageSchema, raw) : null;
-        } catch {
-          return null;
-        }
-      }),
-  );
-  return loaded.filter((msg): msg is AgentMessage => msg !== null);
-}
-
-function safeReaderFile(readerKey: string): string {
-  const clean = readerKey.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 80) || "default";
-  return join(cursorsDir(), `${clean}.json`);
-}
-
-export async function readInboxCursor(readerKey: string): Promise<number> {
-  const raw = await readJsonOrNull(safeReaderFile(readerKey)).catch(() => null);
-  if (isRecord(raw) && typeof raw.lastTimestamp === "number") {
-    return raw.lastTimestamp;
-  }
-  return 0;
-}
-
-export async function writeInboxCursor(readerKey: string, lastTimestamp: number): Promise<void> {
-  await atomicWriteJson(safeReaderFile(readerKey), { lastTimestamp, updatedAt: Date.now() });
-}
-
 export async function cleanupOldWorkers(maxAgeDays?: number): Promise<void> {
   const days = maxAgeDays ?? (await readConfig()).keepWorkersForDays;
   const cutoff = Date.now() - days * 86_400_000;
@@ -264,20 +204,5 @@ export async function cleanupOldWorkers(maxAgeDays?: number): Promise<void> {
       .map((rec) =>
         rm(workerPaths(rec.id).dir, { recursive: true, force: true }).catch(() => undefined),
       ),
-  );
-  let entries: string[] = [];
-  try {
-    entries = await readdir(messagesDir());
-  } catch {
-    return;
-  }
-  await Promise.all(
-    entries.map(async (file) => {
-      const full = join(messagesDir(), file);
-      const info = await stat(full).catch(() => null);
-      if (info && info.mtimeMs < cutoff) {
-        await rm(full, { force: true }).catch(() => undefined);
-      }
-    }),
   );
 }

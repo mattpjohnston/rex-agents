@@ -1,8 +1,6 @@
-import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
-import { sendAgentMessage } from "./messages.ts";
 import { isTakenOver, readTurnPointer, readWorkerOrNull, writeTurnResultOnce } from "./store.ts";
-import { isRecord, type TurnOutcome, type TurnResult, type WorkerRecord } from "./types.ts";
+import { isRecord, type TurnOutcome, type TurnResult } from "./types.ts";
 
 export type HookKind = "claude-stop" | "codex-stop" | "agy-stop";
 
@@ -187,46 +185,6 @@ async function withStateDirEnv<T>(env: NodeJS.ProcessEnv, fn: () => Promise<T>):
   }
 }
 
-function completionPreview(result: TurnResult): string {
-  const source = result.assistantText.trim() || result.reason?.trim() || "(no output)";
-  return source.replace(/\s+/g, " ").trim().slice(0, 240);
-}
-
-export async function notifyParentCompletion(
-  worker: WorkerRecord,
-  result: TurnResult,
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<void> {
-  const preview = completionPreview(result);
-  await sendAgentMessage({
-    from: worker.name,
-    to: worker.parentName?.trim() || "coordinator",
-    body: `[turn ${result.seq} ${result.outcome}] ${preview}`,
-    sessionId: worker.parentSessionId,
-  }).catch(() => undefined);
-
-  const threadId = worker.parentThreadId?.trim();
-  if (worker.notifyParent !== false && worker.parentAgent === "codex" && threadId) {
-    const codexBin =
-      env.REX_AGENTS_CODEX?.trim() || process.env.REX_AGENTS_CODEX?.trim() || "codex";
-    const wakeupMessage = `[rex-agents] Worker ${worker.name} (${worker.agent}) finished turn ${result.seq} (${result.outcome}): ${preview}`;
-    await new Promise<void>((resolvePromise) => {
-      try {
-        execFile(
-          codexBin,
-          ["queue", "--thread", threadId, "--message", wakeupMessage],
-          { encoding: "utf8", timeout: 5_000, maxBuffer: 1024 * 1024 },
-          () => {
-            resolvePromise();
-          },
-        );
-      } catch {
-        resolvePromise();
-      }
-    });
-  }
-}
-
 export async function handleStopHook(
   kind: HookKind,
   stdinText: string,
@@ -324,10 +282,6 @@ export async function handleStopHook(
     };
 
     const written = await writeTurnResultOnce(result);
-    if (written) {
-      await notifyParentCompletion(worker, result, env);
-      return { written: true };
-    }
-    return { written: false, reason: "already-written" };
+    return written ? { written: true } : { written: false, reason: "already-written" };
   });
 }

@@ -3,7 +3,6 @@ import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { formatMessages, readAgentInbox, sendAgentMessage } from "../src/messages.ts";
 import {
   cleanupOldWorkers,
   isTakenOver,
@@ -80,12 +79,12 @@ function makeWorkerRecord(id: string, overrides: Partial<WorkerRecord> = {}): Wo
   };
 }
 
-describe("store, worktree, and messages", () => {
+describe("store and worktree", () => {
   let rootDir: string;
   const savedEnv: Record<string, string | undefined> = {};
 
   beforeEach(async () => {
-    rootDir = await mkdtemp(join(tmpdir(), "rex-agents-swm-"));
+    rootDir = await mkdtemp(join(tmpdir(), "rex-agents-sw-"));
     savedEnv.REX_AGENTS_STATE_DIR = process.env.REX_AGENTS_STATE_DIR;
     savedEnv.REX_AGENTS_CONFIG = process.env.REX_AGENTS_CONFIG;
     process.env.REX_AGENTS_STATE_DIR = join(rootDir, "state");
@@ -206,78 +205,5 @@ describe("store, worktree, and messages", () => {
     expect(committedDone.removedAt).toBeUndefined();
     expect(committedDone.keptReason).toContain("unmerged commits");
     expect(committedDone.diffStat).toContain("feature.ts");
-  });
-
-  it("delivers direct and broadcast messages with session filtering and cursor tracking", async () => {
-    const m1 = await sendAgentMessage({
-      from: "worker-a",
-      to: "coordinator",
-      body: "found bug in auth",
-      sessionId: "sess-1",
-    });
-    const m2 = await sendAgentMessage({
-      from: "worker-b",
-      to: "all",
-      body: "tests green",
-      sessionId: "sess-1",
-    });
-    await sendAgentMessage({
-      from: "coordinator",
-      to: "all",
-      body: "self broadcast should be filtered",
-      sessionId: "sess-1",
-    });
-    await sendAgentMessage({
-      from: "other-session-agent",
-      to: "coordinator",
-      body: "wrong session",
-      sessionId: "sess-2",
-    });
-    const mGlobal = await sendAgentMessage({
-      from: "global-bot",
-      to: "coordinator",
-      body: "global alert",
-      sessionId: null,
-    });
-
-    const peek = await readAgentInbox({
-      reader: "coordinator",
-      sessionId: "sess-1",
-      markRead: false,
-    });
-    expect(peek.map((m) => m.id)).toEqual([m1.id, m2.id, mGlobal.id]);
-
-    const firstRead = await readAgentInbox({
-      reader: "coordinator",
-      sessionId: "sess-1",
-    });
-    expect(firstRead.map((m) => m.id)).toEqual([m1.id, m2.id, mGlobal.id]);
-    expect(formatMessages(firstRead)).toContain("worker-a -> coordinator: found bug in auth");
-
-    const emptyRead = await readAgentInbox({
-      reader: "coordinator",
-      sessionId: "sess-1",
-    });
-    expect(emptyRead).toEqual([]);
-
-    const mNext = await sendAgentMessage({
-      from: "worker-a",
-      to: "coordinator",
-      body: "follow-up",
-      sessionId: "sess-1",
-    });
-    const nextRead = await readAgentInbox({
-      reader: "coordinator",
-      sessionId: "sess-1",
-    });
-    expect(nextRead.map((m) => m.id)).toEqual([mNext.id]);
-
-    const allRead = await readAgentInbox({
-      reader: "coordinator",
-      sessionId: "sess-1",
-      includeAll: true,
-      markRead: false,
-    });
-    expect(allRead.map((m) => m.id)).toEqual([m1.id, m2.id, mGlobal.id, mNext.id]);
   });
 });
