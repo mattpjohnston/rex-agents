@@ -1,0 +1,13 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "rex-agents",
+  "version": "0.1.0",
+  "description": "Spawn, steer, and orchestrate interactive Claude Code, Codex, Pi, and Antigravity sessions inside Rex.",
+  "author": {
+    "name": "Matthew Johnston"
+  },
+  "homepage": "https://github.com/mattpjohnston/rex-agents",
+  "repository": "https://github.com/mattpjohnston/rex-agents",
+  "license": "MIT",
+  "keywords": ["rex", "agents", "mcp", "claude-code", "codex", "pi", "antigravity", "worktree"]
+}

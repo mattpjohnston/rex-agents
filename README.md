@@ -1,6 +1,6 @@
 # rex-agents
 
-`rex-agents` is a CLI, stdio MCP server, and Rex Lua toolkit for [Rex](https://www.superlogical.com/rex). It lets Claude Code, Codex, Pi, and Antigravity spawn, message, and coordinate each other as real interactive sessions inside Rex. Every worker uses your local CLI authentication and subscriptions.
+`rex-agents` is a CLI, stdio MCP server, and Rex Lua toolkit for [Rex](https://www.superlogical.com/rex). It lets Claude Code, Codex, Pi, and Antigravity spawn, steer, and coordinate each other as real interactive sessions inside Rex. Every worker uses your local CLI authentication and subscriptions.
 
 ## How it works
 
@@ -15,9 +15,8 @@ A parent agent delegates work through a local Rex server in five steps:
 ## Core workflows
 
 - **Ephemeral cross-model delegation.** Run a single turn in another model for code review, debugging, or research. `rex-agents` returns the final answer and `git diff --stat`, then closes the pane when it is unfocused.
-- **Persistent chief-of-staff workers.** Pass `--persistent` or `lifecycle: "persistent"` to keep a worker warm and idle between turns. Send follow-up prompts with `send` or `rex_worker_send`. `rex-agents` delivers follow-ups through `codex queue` for Codex workers and bracketed paste for other CLIs. If the pane exited, `rex-agents` resumes the session automatically. When a background worker finishes a turn, it posts a summary to its parent inbox and wakes a parent Codex session with `codex queue`.
+- **Persistent workers.** Pass `--persistent` or `lifecycle: "persistent"` to keep a worker warm and idle between turns. Send follow-up prompts with `send` or `rex_worker_send`. `rex-agents` delivers follow-ups through `codex queue` for Codex workers and bracketed paste for other CLIs. If the pane exited, `rex-agents` resumes the session automatically.
 - **Parallel git worktree writers.** Pass `--worktree` or `worktree: true` to isolate each writer at `<repo>.worktrees/<name>-<id>` on branch `rex-agent/<name>-<id>`. `rex-agents` removes clean empty worktrees automatically on close. Worktrees with commits or uncommitted changes stay on disk with a `git diff --stat` summary.
-- **Peer messaging.** Send notes between named workers, `coordinator`, and `all` through a file-backed mailbox. Each reader tracks its own read cursor with `message send`, `message inbox`, or `rex_message`.
 - **Remote Rex hosts.** Offload workers to any host configured in `rex hosts`. Pass `--host <label>` on the CLI or `host` in `rex_delegate`. List available hosts with `rex-agents hosts` or `rex_worker_control`.
 
 ## Requirements and setup
@@ -70,7 +69,15 @@ Run these commands from the `rex-agents` repository root. Replace `/path/to/rex-
    }
    ```
 
-4. Add the Rex Lua actions, direct chords, `agents` one-shot key mode, and guarded session resume trust rules to `~/.config/rex/init.lua`:
+4. Install the bundled skill:
+
+   ```sh
+   npx skills add mattpjohnston/rex-agents
+   ```
+
+   The repository root also ships `plugin.json` and `.mcp.json` for plugin-aware agent clients.
+
+5. Add the Rex Lua actions, direct chords, `agents` one-shot key mode, and guarded session resume trust rules to `~/.config/rex/init.lua`:
 
    ```lua
    dofile("/path/to/rex-agents/rex/agents.lua")
@@ -90,7 +97,6 @@ Run these commands from the `rex-agents` repository root. Replace `/path/to/rex-
    rex.bind("agents/t", "rex_agents_takeover")
    rex.bind("agents/b", "rex_agents_jump_parent")
    rex.bind("agents/n", "rex_agents_next_waiting")
-   rex.bind("agents/w", "rex_agents_watcher")
 
    if type(rex.set) == "function" then
      local trusted_dirs = { "~/Code", "~/repos" }
@@ -113,19 +119,11 @@ Run these commands from the `rex-agents` repository root. Replace `/path/to/rex-
    rex config reload
    ```
 
-5. Start the optional live event watcher when you want real-time OSC 7501 status labels and macOS notifications. Press `ctrl+shift+g` then `w` to run `rex_agents_watcher` and toggle `rex/watcher.lua` in a detached Rex block with no extra tab. You can also run the watcher directly in a terminal:
-
-   ```sh
-   rex do /path/to/rex-agents/rex/watcher.lua --all
-   ```
-
-   `rex/watcher.lua` subscribes to Rex `terminal.program_status_changed` events and does not poll. It updates managed worker block labels and single-block window labels with one of five prefixes. It uses `⚠` when blocked, `✗` when failed, `⏳` when working, `✓` when done, and `↳` when a persistent worker is idle. When an unfocused or minimized worker blocks, fails, or finishes, the watcher sends a macOS notification through `osascript`.
-
 ## Using rex-agents
 
 ### Rex keybindings
 
-`rex/agents.lua` registers eight Rex actions. Trigger them with direct chords or press `ctrl+shift+g` then a single key in the `agents` one-shot mode.
+`rex/agents.lua` registers seven Rex actions. Trigger them with direct chords or press `ctrl+shift+g` then a single key in the `agents` one-shot mode.
 
 | Action                     | Direct chord   | One-shot key | Behavior                                                                                                    |
 | -------------------------- | -------------- | ------------ | ----------------------------------------------------------------------------------------------------------- |
@@ -136,18 +134,16 @@ Run these commands from the `rex-agents` repository root. Replace `/path/to/rex-
 | `rex_agents_takeover`      | `ctrl+shift+t` | `agents/t`   | Claim the focused worker pane for manual interaction so hooks and auto-close stop acting on it.             |
 | `rex_agents_jump_parent`   | `ctrl+shift+b` | `agents/b`   | Focus the parent agent pane from a worker pane.                                                             |
 | `rex_agents_next_waiting`  | `ctrl+shift+n` | `agents/n`   | Focus the oldest blocked terminal across all Rex sessions and expand minimized drawers.                     |
-| `rex_agents_watcher`       | None           | `agents/w`   | Start or stop the detached `rex/watcher.lua` live event watcher.                                            |
 
 ### MCP tools
 
-Start the stdio MCP server with `node bin/rex-agents.mjs mcp`. It exposes four tools:
+Start the stdio MCP server with `node bin/rex-agents.mjs mcp`. It exposes three tools:
 
-| Tool                 | Purpose                                                                   | Parameters                                                                                                                                                                                                                                                                                |
-| -------------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `rex_delegate`       | Spawn an interactive `claude`, `codex`, `pi`, or `agy` worker inside Rex. | `agent`, `task`, `name`, `lifecycle` (`ephemeral` or `persistent`), `access` (`write`, `inspect`, or `read`), `layout` (`drawer`, `split`, or `tab`), `visible`, `worktree`, `background`, `keepOpen`, `model`, `effort`, `continueFrom`, `cwd`, `timeoutSeconds`, `host`, `notifyParent` |
-| `rex_worker_send`    | Send a follow-up prompt to a warm persistent worker.                      | `worker`, `message`, `wait`, `timeoutSeconds`                                                                                                                                                                                                                                             |
-| `rex_worker_control` | Manage workers or list configured remote Rex hosts.                       | `operation` (`list`, `wait`, `inspect`, `cancel`, `close`, `layout`, or `hosts`), `worker`, `workers`, `layout`, `focus`, `lines`, `timeoutSeconds`, `includeTerminal`                                                                                                                    |
-| `rex_message`        | Send a peer message or read your agent inbox.                             | `operation` (`send` or `inbox`), `to`, `body`, `from`, `markRead`, `includeAll`                                                                                                                                                                                                           |
+| Tool                 | Purpose                                                                   | Parameters                                                                                                                                                                                                                                                                |
+| -------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rex_delegate`       | Spawn an interactive `claude`, `codex`, `pi`, or `agy` worker inside Rex. | `agent`, `task`, `name`, `lifecycle` (`ephemeral` or `persistent`), `access` (`write`, `inspect`, or `read`), `layout` (`drawer`, `split`, or `tab`), `visible`, `worktree`, `background`, `keepOpen`, `model`, `effort`, `continueFrom`, `cwd`, `timeoutSeconds`, `host` |
+| `rex_worker_send`    | Send a follow-up prompt to a warm persistent worker.                      | `worker`, `message`, `wait`, `timeoutSeconds`                                                                                                                                                                                                                             |
+| `rex_worker_control` | Manage workers or list configured remote Rex hosts.                       | `operation` (`list`, `wait`, `inspect`, `cancel`, `close`, `layout`, or `hosts`), `worker`, `workers`, `layout`, `focus`, `lines`, `timeoutSeconds`, `includeTerminal`                                                                                                    |
 
 ### CLI examples
 
@@ -179,13 +175,6 @@ node bin/rex-agents.mjs hosts
 node bin/rex-agents.mjs run codex --host ws --name remote-build --bg "Run the full test suite"
 ```
 
-Exchange peer messages between workers and the coordinator:
-
-```sh
-node bin/rex-agents.mjs message send backend --from chief "Rebase onto main before finishing"
-node bin/rex-agents.mjs message inbox --reader backend
-```
-
 ## Configuration and state
 
 Create `~/.config/rex-agents/config.json` to override default runtime settings. Override the config file path with `REX_AGENTS_CONFIG` or `XDG_CONFIG_HOME`.
@@ -197,28 +186,24 @@ Create `~/.config/rex-agents/config.json` to override default runtime settings. 
   "defaultLayout": "drawer",
   "startMinimized": true,
   "keepOpen": false,
-  "keepWorkersForDays": 30,
-  "autoNotifyParent": true
+  "keepWorkersForDays": 30
 }
 ```
 
-| Field                | Default    | Effect                                                                                                                                                       |
-| -------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `maxConcurrent`      | `6`        | Maximum active workers allowed at once, from `1` to `20`.                                                                                                    |
-| `maxDepth`           | `2`        | Maximum nesting depth for recursive delegation, from `1` to `5`.                                                                                             |
-| `defaultLayout`      | `"drawer"` | Default pane layout (`drawer`, `split`, or `tab`).                                                                                                           |
-| `startMinimized`     | `true`     | Open new floating drawers minimized unless `visible` is true.                                                                                                |
-| `keepOpen`           | `false`    | Keep ephemeral worker panes open after completion.                                                                                                           |
-| `keepWorkersForDays` | `30`       | Retention window in days for finished worker metadata, from `1` to `365`.                                                                                    |
-| `autoNotifyParent`   | `true`     | Post turn summaries to the parent inbox and wake parent Codex sessions with `codex queue` unless overridden per worker with `notifyParent` or `--no-notify`. |
+| Field                | Default    | Effect                                                                    |
+| -------------------- | ---------- | ------------------------------------------------------------------------- |
+| `maxConcurrent`      | `6`        | Maximum active workers allowed at once, from `1` to `20`.                 |
+| `maxDepth`           | `2`        | Maximum nesting depth for recursive delegation, from `1` to `5`.          |
+| `defaultLayout`      | `"drawer"` | Default pane layout (`drawer`, `split`, or `tab`).                        |
+| `startMinimized`     | `true`     | Open new floating drawers minimized unless `visible` is true.             |
+| `keepOpen`           | `false`    | Keep ephemeral worker panes open after completion.                        |
+| `keepWorkersForDays` | `30`       | Retention window in days for finished worker metadata, from `1` to `365`. |
 
 Runtime state lives in `~/.local/state/rex-agents/`. Override that directory with `REX_AGENTS_STATE_DIR` or `XDG_STATE_HOME`.
 
 - `workers/<id>/worker.json` stores the worker record and Rex pane location.
 - `workers/<id>/turn.json` tracks the active turn sequence and prompt path.
 - `workers/<id>/turns/<seq>-result.json` stores each turn result through an atomic temporary file and hard link.
-- `messages/` stores one JSON file per peer message.
-- `cursors/` stores per-reader inbox cursors.
 
 ## Verification
 
