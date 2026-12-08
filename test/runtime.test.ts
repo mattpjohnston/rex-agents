@@ -89,7 +89,7 @@ interface FakeRexState {
 
 const FAKE_REX_SCRIPT = `#!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const stateFile = process.env.FAKE_REX_STATE;
@@ -107,7 +107,9 @@ function load() {
   return JSON.parse(readFileSync(stateFile, "utf8"));
 }
 function save(s) {
-  writeFileSync(stateFile, JSON.stringify(s, null, 2));
+  const tmp = stateFile + "." + process.pid + "." + Math.random().toString(16).slice(2) + ".tmp";
+  writeFileSync(tmp, JSON.stringify(s, null, 2));
+  renameSync(tmp, stateFile);
 }
 function isAlive(pid) {
   if (!pid) return false;
