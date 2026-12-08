@@ -1,4 +1,3 @@
-local DRAWER_BOUNDS = { 0.54, 0.04, 0.44, 0.92 }
 local WATCHER_LABEL = "rex-agents-watcher"
 
 local function resolve_repo_dir()
@@ -229,7 +228,7 @@ local function toggle_drawer(ctx)
   local workers = list_workers({ session_id = session_id }) or {}
   local candidate = nil
   for _, w in ipairs(workers) do
-    if not is_terminal_status(w.status) and type(w.rex) == "table" and w.rex.blockId then
+    if not is_terminal_status(w.status) and not (w.host and w.host ~= "") and type(w.rex) == "table" and w.rex.blockId then
       if w.parentWindowId == win.window_id or w.rex.windowId == win.window_id then
         candidate = w
         break
@@ -241,20 +240,9 @@ local function toggle_drawer(ctx)
 
   local target_win, target_layer = locate_block_in_view(view, candidate.rex.blockId)
   if target_win and target_win.window_id == win.window_id and target_layer and target_layer.kind ~= "floating" then
-    local floated = rex.call("session.float_block", {
-      session_id = session_id,
-      block_id = candidate.rex.blockId,
-      bounds = DRAWER_BOUNDS,
-    })
-    if floated and floated.layer_id then
-      rex.call("session.set_layer_state", {
-        session_id = session_id,
-        layer_id = floated.layer_id,
-        state = "normal",
-        focus = true,
-      })
-      return { status = "floated", workerId = candidate.id, layerId = floated.layer_id }
-    end
+    local _, cli_err = run_cli({ "layout", candidate.id, "drawer", "--focus" })
+    if cli_err then error(cli_err, 0) end
+    return { status = "floated", workerId = candidate.id }
   end
 
   focus_block_smart(candidate.rex.sessionId or session_id, candidate.rex.blockId, candidate.rex.windowId)
@@ -357,11 +345,12 @@ end
 local function takeover_focused(ctx)
   local session_id, _, _, block_id = active_context(ctx)
   if not block_id then return { status = "no_block" } end
-  local worker = find_worker_by_block(block_id, session_id)
-  local target = (worker and worker.id) or block_id
-  local out, cli_err = run_cli({ "takeover", target })
+  local worker, err = find_worker_by_block(block_id, session_id)
+  if err then error(err, 0) end
+  if not worker then return { status = "not_a_worker" } end
+  local out, cli_err = run_cli({ "takeover", worker.id })
   if cli_err then error(cli_err, 0) end
-  return { status = "taken_over", target = target, message = (out or ""):gsub("%s+$", "") }
+  return { status = "taken_over", target = worker.id, message = (out or ""):gsub("%s+$", "") }
 end
 
 local function jump_parent(ctx)
