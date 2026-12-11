@@ -10,7 +10,7 @@
     "url": "git+https://github.com/mattpjohnston/rex-agents.git"
   },
   "bin": {
-    "rex-agents": "./bin/rex-agents.mjs"
+    "rex-agents": "bin/rex-agents.mjs"
   },
   "files": [
     "bin",

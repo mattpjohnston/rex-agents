@@ -1,0 +1,51 @@
+name: Publish
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+      - run: pnpm install --frozen-lockfile
+      - name: Verify package.json and plugin.json versions match
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const plugin = JSON.parse(fs.readFileSync("plugin.json", "utf8")).version;
+            if (!pkg || pkg !== plugin) {
+              console.error(`Version mismatch: package.json (${pkg}) !== plugin.json (${plugin})`);
+              process.exit(1);
+            }
+          '
+      - name: Verify tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const expected = `v${pkg}`;
+            if (process.env.REF_NAME !== expected) {
+              console.error(`Tag mismatch: ${process.env.REF_NAME} !== ${expected}`);
+              process.exit(1);
+            }
+          '
+      - run: ./scripts/check.sh
+      - run: npm publish --provenance --access public
