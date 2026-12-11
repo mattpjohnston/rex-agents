@@ -463,6 +463,7 @@ function usage(): string {
     "  -V, --version                        Print version",
     "",
     "Run `rex-agents <command> --help` for command-specific options.",
+    "Bugs: https://github.com/mattpjohnston/rex-agents/issues",
   ].join("\n");
 }
 

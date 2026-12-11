@@ -783,9 +783,15 @@ describe("bin/rex-agents.mjs subprocess", () => {
     const conflictRun = await runBin(["run", "codex", "--file", "a.txt", "--stdin"]);
     expect(conflictRun.code).toBe(1);
     expect(conflictRun.stderr).toContain("Cannot combine --file with --stdin.");
+    expect(conflictRun.stderr).not.toContain("Bugs:");
 
     const conflictSend = await runBin(["send", "backend", "--stdin", "inline text"]);
     expect(conflictSend.code).toBe(1);
     expect(conflictSend.stderr).toContain("Cannot combine --stdin with inline prompt text.");
+    expect(conflictSend.stderr).not.toContain("Bugs:");
+
+    const topHelp = await runBin(["--help"]);
+    expect(topHelp.code).toBe(0);
+    expect(topHelp.stdout).toContain("Bugs: https://github.com/mattpjohnston/rex-agents/issues");
   });
 });
