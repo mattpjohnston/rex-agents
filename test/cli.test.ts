@@ -550,6 +550,16 @@ describe("CLI command dispatch and --json vs formatted output", () => {
         return {
           codex: { path: "/tmp/codex.json", status: "added", command: "node bin hook codex-stop" },
           agy: { path: "/tmp/agy.json", status: "unchanged", command: "node bin hook agy-stop" },
+          copilot: {
+            path: "/tmp/copilot.json",
+            status: "added",
+            command: "node bin hook copilot-stop",
+          },
+          opencode: {
+            path: "/tmp/opencode.js",
+            status: "added",
+            command: "node bin hook opencode-stop",
+          },
           dryRun: options?.dryRun ?? false,
         };
       },
@@ -718,6 +728,8 @@ describe("CLI command dispatch and --json vs formatted output", () => {
     await main(["setup", "--apply", "--dry-run"], { deps, io: setupDry.io });
     expect(setupDry.stdout()).toContain("[dry-run] Codex hooks (/tmp/codex.json): added");
     expect(setupDry.stdout()).toContain("[dry-run] Antigravity hooks (/tmp/agy.json): unchanged");
+    expect(setupDry.stdout()).toContain("[dry-run] Copilot hooks (/tmp/copilot.json): added");
+    expect(setupDry.stdout()).toContain("[dry-run] OpenCode plugin (/tmp/opencode.js): added");
     const setupJson = createMemoryIO();
     await main(["setup", "--apply", "--json"], { deps, io: setupJson.io });
     expect(JSON.parse(setupJson.stdout())).toMatchObject({ dryRun: false });

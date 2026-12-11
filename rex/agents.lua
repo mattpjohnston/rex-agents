@@ -555,6 +555,8 @@ local function spawn_worker(ctx)
       { id = "codex", title = "Codex CLI", subtitle = "codex", icon = "terminal" },
       { id = "agy", title = "Antigravity", subtitle = "agy", icon = "terminal" },
       { id = "pi", title = "Pi", subtitle = "pi", icon = "terminal" },
+      { id = "opencode", title = "OpenCode", subtitle = "opencode", icon = "terminal" },
+      { id = "copilot", title = "Copilot CLI", subtitle = "copilot", icon = "terminal" },
     },
   }))
   if not agent then return { status = "cancelled" } end
@@ -607,9 +609,9 @@ end
 rex.action{
   name = "rex_agents_spawn",
   title = "Spawn Rex Agent…",
-  description = "Pick an agent (claude, codex, agy, pi) and launch it in a minimized drawer",
+  description = "Pick an agent (claude, codex, agy, pi, opencode, copilot) and launch it in a minimized drawer",
   category = "Agents",
-  keywords = "rex agents spawn new claude codex agy pi",
+  keywords = "rex agents spawn new claude codex agy pi opencode copilot",
   run = spawn_worker,
 }
 

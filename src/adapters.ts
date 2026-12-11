@@ -116,6 +116,13 @@ function mapPiEffort(effort: EffortLevel): "off" | "minimal" | "low" | "medium" 
   return effort;
 }
 
+function mapCopilotEffort(
+  effort: EffortLevel,
+): "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" {
+  if (effort === "off") return "none";
+  return effort;
+}
+
 function buildClaudeSettings(rexAgentsBin?: string): string {
   const binPath = rexAgentsBin?.trim() || DEFAULT_REX_AGENTS_BIN;
   const command = `${shellQuote(process.execPath)} ${shellQuote(binPath)} hook claude-stop`;
@@ -337,11 +344,81 @@ const piAdapter: AgentAdapter = {
   },
 };
 
+const opencodeAdapter: AgentAdapter = {
+  kind: "opencode",
+  defaultBin: "opencode",
+  envBinKey: "REX_AGENTS_OPENCODE",
+  supportsNativeQueue: false,
+  buildLaunch(options, binPath) {
+    // --standalone runs a private server so REX_AGENT_RUN_ID stays scoped to this worker's plugin.
+    const args: string[] = [
+      binPath,
+      "mini",
+      "--standalone",
+      "--agent",
+      options.access === "write" ? "build" : "plan",
+    ];
+
+    if (options.model) {
+      args.push("--model", options.model);
+    }
+    if (options.continueSessionId) {
+      args.push("--session", options.continueSessionId);
+    }
+
+    const promptArg =
+      options.remote || canPassInlinePrompt(options.prompt, [])
+        ? options.prompt
+        : promptFileInstruction(options.promptFile);
+    args.push("--prompt", promptArg);
+
+    return Promise.resolve(finalizeLaunch(options, args));
+  },
+};
+
+const copilotAdapter: AgentAdapter = {
+  kind: "copilot",
+  defaultBin: "copilot",
+  envBinKey: "REX_AGENTS_COPILOT",
+  supportsNativeQueue: false,
+  buildLaunch(options, binPath) {
+    const args: string[] = [binPath, "--name", options.name, "--no-auto-update"];
+
+    if (options.access === "read") {
+      args.push("--plan", "--deny-tool", "write", "--deny-tool", "shell");
+    } else if (options.access === "inspect") {
+      args.push("--deny-tool", "write", "--allow-all-paths");
+    } else {
+      args.push("--allow-all");
+    }
+
+    if (options.model) {
+      args.push("--model", options.model);
+    }
+    if (options.effort) {
+      args.push("--reasoning-effort", mapCopilotEffort(options.effort));
+    }
+    if (options.continueSessionId) {
+      args.push("--resume", options.continueSessionId);
+    }
+
+    const promptArg =
+      options.remote || canPassInlinePrompt(options.prompt, [])
+        ? options.prompt
+        : promptFileInstruction(options.promptFile);
+    args.push("-i", promptArg);
+
+    return Promise.resolve(finalizeLaunch(options, args));
+  },
+};
+
 export const ADAPTERS: Record<AgentKind, AgentAdapter> = {
   claude: claudeAdapter,
   codex: codexAdapter,
   pi: piAdapter,
   agy: agyAdapter,
+  opencode: opencodeAdapter,
+  copilot: copilotAdapter,
 };
 
 export async function buildAdapterLaunch(

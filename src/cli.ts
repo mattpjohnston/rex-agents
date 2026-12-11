@@ -70,7 +70,7 @@ export const COMMAND_USAGE: Record<CommandName, string> = {
   run: [
     "Usage: rex-agents run <agent> [options] [task...]",
     "",
-    "Spawn an interactive agent worker (claude|codex|pi|agy) inside Rex.",
+    "Spawn an interactive agent worker (claude|codex|pi|agy|opencode|copilot) inside Rex.",
     "Pass the prompt inline, with --file <path> (or --file - for stdin), with --stdin,",
     "or by piping stdin (for example with a single-quoted heredoc <<'EOF').",
     "",
@@ -206,7 +206,7 @@ export const COMMAND_USAGE: Record<CommandName, string> = {
   ].join("\n"),
 
   hook: [
-    "Usage: rex-agents hook <claude-stop|codex-stop|agy-stop>",
+    "Usage: rex-agents hook <claude-stop|codex-stop|agy-stop|opencode-stop|copilot-stop>",
     "",
     "Handle Stop hook payload from stdin (fail-safe; always exits 0).",
     "",
@@ -440,7 +440,7 @@ function usage(): string {
     "Usage: rex-agents <command> [options]",
     "",
     "Commands:",
-    "  run <agent> [task...]                Spawn an agent worker (claude|codex|pi|agy)",
+    "  run <agent> [task...]                Spawn an agent worker (claude|codex|pi|agy|opencode|copilot)",
     "    --file <path> --stdin --name <name> --persistent --access <write|inspect|read>",
     "    --layout <drawer|split|tab> --visible --worktree --bg --keep-open --model <m>",
     "    --effort <level> --continue <worker> --cwd <dir> --timeout <sec> --host <label> --json",
@@ -455,7 +455,7 @@ function usage(): string {
     "  hosts                                List configured remote Rex hosts (--json)",
     "  setup                                Print setup guide (--apply --dry-run --json)",
     "  mcp                                  Start stdio MCP server (optional fallback)",
-    "  hook <claude-stop|codex-stop|agy-stop>  Handle Stop hook stdin (always exits 0)",
+    "  hook <claude-stop|codex-stop|agy-stop|opencode-stop|copilot-stop>  Handle Stop hook stdin (always exits 0)",
     "  help [command]                       Show help for a command",
     "",
     "Global options:",
@@ -741,7 +741,13 @@ export async function main(
       // Stop hooks must never fail or block the host CLI.
       try {
         const rawKind = rest[0];
-        if (rawKind !== "claude-stop" && rawKind !== "codex-stop" && rawKind !== "agy-stop") {
+        if (
+          rawKind !== "claude-stop" &&
+          rawKind !== "codex-stop" &&
+          rawKind !== "agy-stop" &&
+          rawKind !== "opencode-stop" &&
+          rawKind !== "copilot-stop"
+        ) {
           return;
         }
         const kind: HookKind = rawKind;
@@ -765,6 +771,10 @@ export async function main(
           const prefix = result.dryRun ? "[dry-run] " : "";
           printLine(`${prefix}Codex hooks (${result.codex.path}): ${result.codex.status}`);
           printLine(`${prefix}Antigravity hooks (${result.agy.path}): ${result.agy.status}`);
+          printLine(`${prefix}Copilot hooks (${result.copilot.path}): ${result.copilot.status}`);
+          printLine(
+            `${prefix}OpenCode plugin (${result.opencode.path}): ${result.opencode.status}`,
+          );
         }
         return;
       }

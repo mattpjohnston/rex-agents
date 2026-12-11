@@ -16,6 +16,8 @@ interface HookInstallOutcome {
 interface SetupApplyResult {
   codex: HookInstallOutcome;
   agy: HookInstallOutcome;
+  copilot: HookInstallOutcome;
+  opencode: HookInstallOutcome;
   dryRun: boolean;
 }
 
@@ -37,11 +39,13 @@ function shellQuote(arg: string): string {
   return /^[a-zA-Z0-9._/@:-]+$/.test(arg) ? arg : posixQuote(arg);
 }
 
-function buildHookCommand(binPath: string, hookKind: "codex-stop" | "agy-stop"): string {
+type ManagedHookKind = "codex-stop" | "agy-stop" | "copilot-stop" | "opencode-stop";
+
+function buildHookCommand(binPath: string, hookKind: ManagedHookKind): string {
   return `${posixQuote(process.execPath)} ${posixQuote(binPath)} hook ${hookKind}`;
 }
 
-function isManagedHookCommand(value: unknown, hookKind: "codex-stop" | "agy-stop"): boolean {
+function isManagedHookCommand(value: unknown, hookKind: ManagedHookKind): boolean {
   return (
     typeof value === "string" && value.includes("rex-agents") && value.includes(`hook ${hookKind}`)
   );
@@ -62,11 +66,15 @@ async function readJsonObjectOrEmpty(filePath: string): Promise<Record<string, u
   }
 }
 
-async function atomicWriteJsonFile(filePath: string, data: unknown): Promise<void> {
+async function atomicWriteTextFile(filePath: string, text: string): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+  await writeFile(tmp, text, { mode: 0o600 });
   await rename(tmp, filePath);
+}
+
+async function atomicWriteJsonFile(filePath: string, data: unknown): Promise<void> {
+  await atomicWriteTextFile(filePath, `${JSON.stringify(data, null, 2)}\n`);
 }
 
 function mergeCodexStopHook(
@@ -148,9 +156,154 @@ function mergeAgyStopHook(
   };
 }
 
+function mergeCopilotStopHook(
+  root: Record<string, unknown>,
+  command: string,
+): { next: Record<string, unknown>; status: HookFileStatus } {
+  const existingHooks = isRecord(root.hooks) ? { ...root.hooks } : {};
+  const existingStop = Array.isArray(existingHooks.agentStop) ? [...existingHooks.agentStop] : [];
+
+  for (let i = 0; i < existingStop.length; i += 1) {
+    const handler = existingStop[i];
+    if (!isRecord(handler)) continue;
+    if (handler.bash === command) {
+      return { next: root, status: "unchanged" };
+    }
+    if (isManagedHookCommand(handler.bash, "copilot-stop")) {
+      existingStop[i] = {
+        ...handler,
+        type: "command",
+        bash: command,
+        timeoutSec: HOOK_TIMEOUT_SECONDS,
+      };
+      return {
+        next: { ...root, version: 1, hooks: { ...existingHooks, agentStop: existingStop } },
+        status: "updated",
+      };
+    }
+  }
+
+  existingStop.push({ type: "command", bash: command, timeoutSec: HOOK_TIMEOUT_SECONDS });
+
+  return {
+    next: { ...root, version: 1, hooks: { ...existingHooks, agentStop: existingStop } },
+    status: "added",
+  };
+}
+
+function buildOpenCodePluginSource(nodePath: string, binPath: string): string {
+  return `// Managed by rex-agents setup --apply. Exits immediately outside rex-agents workers.
+import { spawn } from "node:child_process";
+
+const NODE_BIN = ${JSON.stringify(nodePath)};
+const REX_AGENTS_BIN = ${JSON.stringify(binPath)};
+
+function extractAssistantText(messages) {
+  if (!Array.isArray(messages)) return "";
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (!msg || typeof msg !== "object") continue;
+    if (msg.type !== "assistant" && msg.role !== "assistant") continue;
+    const content = msg.content ?? msg.parts;
+    if (typeof content === "string" && content.trim()) return content.trim();
+    if (Array.isArray(content)) {
+      const chunks = [];
+      for (const part of content) {
+        if (typeof part === "string" && part.trim()) chunks.push(part);
+        else if (part && typeof part === "object" && (part.type === "text" || part.type === undefined) && typeof part.text === "string" && part.text.trim()) {
+          chunks.push(part.text);
+        }
+      }
+      if (chunks.length > 0) return chunks.join("\\n").trim();
+    }
+  }
+  return "";
+}
+
+function sendStopPayload(payload) {
+  return new Promise((resolve) => {
+    const child = spawn(NODE_BIN, [REX_AGENTS_BIN, "hook", "opencode-stop"], {
+      stdio: ["pipe", "ignore", "ignore"],
+      env: process.env,
+    });
+    child.on("error", () => resolve());
+    child.on("close", () => resolve());
+    child.stdin.end(JSON.stringify(payload));
+  });
+}
+
+export default {
+  id: "rex-agents",
+  setup(ctx) {
+    if (!process.env.REX_AGENT_RUN_ID?.trim()) return;
+    const controller = new AbortController();
+
+    void (async () => {
+      try {
+        for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+          const type = event?.type;
+          if (
+            type !== "session.execution.succeeded" &&
+            type !== "session.execution.failed" &&
+            type !== "session.execution.interrupted"
+          ) {
+            continue;
+          }
+          const data = event?.data && typeof event.data === "object" ? event.data : {};
+          const sessionID = typeof data.sessionID === "string" ? data.sessionID : null;
+          let assistantText = "";
+          if (sessionID && ctx.session && typeof ctx.session.context === "function") {
+            try {
+              const messages = await ctx.session.context({ sessionID });
+              assistantText = extractAssistantText(messages);
+            } catch {
+              assistantText = "";
+            }
+          }
+          const outcome =
+            type === "session.execution.failed"
+              ? "failed"
+              : type === "session.execution.interrupted"
+                ? "aborted"
+                : "completed";
+          const reason =
+            type === "session.execution.failed"
+              ? (data.error?.message ?? "failed")
+              : type === "session.execution.interrupted"
+                ? (data.reason ?? "interrupted")
+                : null;
+          await sendStopPayload({
+            sessionID,
+            outcome,
+            reason,
+            last_assistant_message: assistantText,
+          });
+        }
+      } catch {
+        return;
+      }
+    })();
+
+    return () => controller.abort();
+  },
+};
+`;
+}
+
+async function readTextOrNull(filePath: string): Promise<string | null> {
+  try {
+    return await readFile(filePath, "utf8");
+  } catch (error) {
+    if (errnoCode(error) === "ENOENT") return null;
+    throw error;
+  }
+}
+
 export async function applyHooksSetup(options?: {
   codexHooksPath?: string;
   agyHooksPath?: string;
+  copilotHooksPath?: string;
+  opencodePluginPath?: string;
   binPath?: string;
   dryRun?: boolean;
 }): Promise<SetupApplyResult> {
@@ -161,10 +314,20 @@ export async function applyHooksSetup(options?: {
   const agyHooksPath = resolve(
     options?.agyHooksPath ?? join(homedir(), ".gemini", "config", "hooks.json"),
   );
+  const copilotHome = process.env.COPILOT_HOME?.trim() || join(homedir(), ".copilot");
+  const copilotHooksPath = resolve(
+    options?.copilotHooksPath ?? join(copilotHome, "hooks", "rex-agents.json"),
+  );
+  const xdgConfig = process.env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config");
+  const opencodePluginPath = resolve(
+    options?.opencodePluginPath ?? join(xdgConfig, "opencode", "plugins", "rex-agents.js"),
+  );
   const dryRun = options?.dryRun ?? false;
 
   const codexCommand = buildHookCommand(binPath, "codex-stop");
   const agyCommand = buildHookCommand(binPath, "agy-stop");
+  const copilotCommand = buildHookCommand(binPath, "copilot-stop");
+  const opencodeCommand = buildHookCommand(binPath, "opencode-stop");
 
   const codexRoot = await readJsonObjectOrEmpty(codexHooksPath);
   const codexMerged = mergeCodexStopHook(codexRoot, codexCommand);
@@ -178,9 +341,25 @@ export async function applyHooksSetup(options?: {
     await atomicWriteJsonFile(agyHooksPath, agyMerged.next);
   }
 
+  const copilotRoot = await readJsonObjectOrEmpty(copilotHooksPath);
+  const copilotMerged = mergeCopilotStopHook(copilotRoot, copilotCommand);
+  if (!dryRun && copilotMerged.status !== "unchanged") {
+    await atomicWriteJsonFile(copilotHooksPath, copilotMerged.next);
+  }
+
+  const nextPlugin = buildOpenCodePluginSource(process.execPath, binPath);
+  const existingPlugin = await readTextOrNull(opencodePluginPath);
+  const opencodeStatus: HookFileStatus =
+    existingPlugin === null ? "added" : existingPlugin === nextPlugin ? "unchanged" : "updated";
+  if (!dryRun && opencodeStatus !== "unchanged") {
+    await atomicWriteTextFile(opencodePluginPath, nextPlugin);
+  }
+
   return {
     codex: { path: codexHooksPath, status: codexMerged.status, command: codexCommand },
     agy: { path: agyHooksPath, status: agyMerged.status, command: agyCommand },
+    copilot: { path: copilotHooksPath, status: copilotMerged.status, command: copilotCommand },
+    opencode: { path: opencodePluginPath, status: opencodeStatus, command: opencodeCommand },
     dryRun,
   };
 }
@@ -209,7 +388,7 @@ export function formatSetupGuide(repoRoot: string): string {
     "rex-agents setup guide",
     "======================",
     "",
-    "1. Put rex-agents on PATH and install global Codex & Antigravity Stop hooks (idempotent):",
+    "1. Put rex-agents on PATH and install global Codex, Antigravity, Copilot, and OpenCode hooks (idempotent):",
     `   cd ${quotedRoot} && pnpm add -g link:.`,
     "   # Or install from npm: npm install -g rex-agents",
     "   rex-agents setup --apply",

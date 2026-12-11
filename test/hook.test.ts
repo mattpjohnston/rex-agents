@@ -515,3 +515,52 @@ describe("pi-reporter extension", () => {
     await expect(readTurnResult(WORKER_ID, 1)).resolves.toBeNull();
   });
 });
+
+describe("copilot-stop and opencode-stop hooks", () => {
+  it("extracts assistant.message from Copilot events.jsonl and writes turn result", async () => {
+    await writeWorker(makeWorkerRecord({ agent: "copilot", turnSeq: 1 }));
+    const transcript = join(tempDir, "events.jsonl");
+    const lines = [
+      JSON.stringify({ type: "session.start", data: { sessionId: "cop-sess-1" } }),
+      JSON.stringify({
+        type: "assistant.message",
+        data: { content: "Copilot finished the review cleanly." },
+      }),
+    ];
+    await writeFile(transcript, `${lines.join("\n")}\n`, "utf8");
+
+    const res = await handleStopHook(
+      "copilot-stop",
+      JSON.stringify({ sessionId: "cop-sess-1", transcriptPath: transcript }),
+      { REX_AGENT_RUN_ID: WORKER_ID },
+    );
+    expect(res).toEqual({ written: true });
+    expect(await readTurnResult(WORKER_ID, 1)).toMatchObject({
+      outcome: "completed",
+      sessionId: "cop-sess-1",
+      transcriptPath: transcript,
+      assistantText: "Copilot finished the review cleanly.",
+    });
+  });
+
+  it("records opencode-stop completion and failure payloads", async () => {
+    await writeWorker(makeWorkerRecord({ agent: "opencode", turnSeq: 1 }));
+    const res = await handleStopHook(
+      "opencode-stop",
+      JSON.stringify({
+        sessionID: "oc-sess-1",
+        outcome: "failed",
+        reason: "rate limit",
+        last_assistant_message: "Partial analysis",
+      }),
+      { REX_AGENT_RUN_ID: WORKER_ID },
+    );
+    expect(res).toEqual({ written: true });
+    expect(await readTurnResult(WORKER_ID, 1)).toMatchObject({
+      outcome: "failed",
+      reason: "rate limit",
+      sessionId: "oc-sess-1",
+      assistantText: "Partial analysis",
+    });
+  });
+});

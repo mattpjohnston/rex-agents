@@ -1,11 +1,11 @@
 ---
 name: rex-agents
-description: Delegate tasks across Claude Code, Codex, Pi, and Antigravity inside Rex. Use for cross-model reviews, persistent worker sessions, isolated git worktree writers, and remote Rex hosts.
+description: Delegate tasks across Claude Code, Codex, Pi, Antigravity, OpenCode, and Copilot CLI inside Rex. Use for cross-model reviews, persistent worker sessions, isolated git worktree writers, and remote Rex hosts.
 ---
 
 # Rex agents
 
-Use the `rex-agents` CLI to spawn, steer, inspect, and close interactive `claude`, `codex`, `pi`, and `agy` workers inside Rex. Run `rex-agents <command> --help` to check command flags.
+Use the `rex-agents` CLI to spawn, steer, inspect, and close interactive `claude`, `codex`, `pi`, `agy`, `opencode`, and `copilot` workers inside Rex. Run `rex-agents <command> --help` to check command flags.
 
 ## CLI first and MCP fallback
 

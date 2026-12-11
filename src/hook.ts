@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { isTakenOver, readTurnPointer, readWorkerOrNull, writeTurnResultOnce } from "./store.ts";
 import { isRecord, type TurnOutcome, type TurnResult } from "./types.ts";
 
-export type HookKind = "claude-stop" | "codex-stop" | "agy-stop";
+export type HookKind = "claude-stop" | "codex-stop" | "agy-stop" | "opencode-stop" | "copilot-stop";
 
 function isAssistantRole(value: unknown): boolean {
   return value === "assistant" || value === "model";
@@ -56,6 +56,11 @@ function extractTextFromContent(content: unknown): string {
 
 function extractAssistantTextFromEntry(entry: unknown): string | null {
   if (!isRecord(entry)) return null;
+
+  if (entry.type === "assistant.message" && isRecord(entry.data)) {
+    const text = extractTextFromContent(entry.data.content ?? entry.data.text);
+    if (text) return text;
+  }
 
   if (isRecord(entry.message)) {
     const msg = entry.message;
@@ -247,6 +252,35 @@ export async function handleStopHook(
       assistantText =
         directMessage ??
         (transcriptPath ? await extractAssistantFromTranscript(transcriptPath) : "");
+    } else if (kind === "copilot-stop") {
+      sessionId = firstNonEmptyString(payload, ["sessionId", "session_id"]) ?? sessionId;
+      transcriptPath =
+        firstNonEmptyString(payload, ["transcriptPath", "transcript_path"]) ?? transcriptPath;
+      const stopReason = firstNonEmptyString(payload, ["stopReason", "stop_reason"]);
+      if (stopReason && /error|fail/i.test(stopReason)) {
+        outcome = "failed";
+        reason = stopReason;
+      } else if (stopReason && /abort|cancel|interrupt/i.test(stopReason)) {
+        outcome = "aborted";
+        reason = stopReason;
+      }
+      const directMessage = firstNonEmptyString(payload, [
+        "lastAssistantMessage",
+        "last_assistant_message",
+      ]);
+      assistantText =
+        directMessage ??
+        (transcriptPath ? await extractAssistantFromTranscript(transcriptPath) : "");
+    } else if (kind === "opencode-stop") {
+      sessionId =
+        firstNonEmptyString(payload, ["sessionID", "session_id", "sessionId"]) ?? sessionId;
+      const rawOutcome = firstNonEmptyString(payload, ["outcome"]);
+      if (rawOutcome === "failed" || rawOutcome === "aborted" || rawOutcome === "incomplete") {
+        outcome = rawOutcome;
+      }
+      reason = firstNonEmptyString(payload, ["reason", "error"]);
+      assistantText =
+        firstNonEmptyString(payload, ["last_assistant_message", "assistantText", "message"]) ?? "";
     } else {
       if (payload.fullyIdle === false) {
         return { written: false, reason: "not-idle" };

@@ -1,13 +1,13 @@
 # rex-agents
 
-`rex-agents` is a CLI, agent skill, optional stdio MCP server, and Rex Lua toolkit for [Rex](https://www.superlogical.com/rex). It lets Claude Code, Codex, Pi, and Antigravity spawn, steer, and coordinate each other as real interactive sessions inside Rex. Every worker uses your local CLI authentication and subscriptions.
+`rex-agents` is a CLI, agent skill, optional stdio MCP server, and Rex Lua toolkit for [Rex](https://www.superlogical.com/rex). It lets Claude Code, Codex, Pi, Antigravity, OpenCode, and GitHub Copilot CLI spawn, steer, and coordinate each other as real interactive sessions inside Rex. Every worker uses your local CLI authentication and subscriptions.
 
 ## How it works
 
 A parent agent delegates work through a local Rex server in five steps:
 
 1. The parent runs a `rex-agents` CLI command, or calls an optional MCP tool in a sandboxed client.
-2. `rex-agents` launches `claude`, `codex`, `pi`, or `agy` as an interactive CLI inside Rex. By default, the worker opens in a minimized floating drawer attached to the parent window so the parent terminal does not reflow.
+2. `rex-agents` launches `claude`, `codex`, `pi`, `agy`, `opencode`, or `copilot` as an interactive CLI inside Rex. By default, the worker opens in a minimized floating drawer attached to the parent window so the parent terminal does not reflow.
 3. While the worker runs, you can open the drawer with one key and type into the session. You can also switch the pane between a drawer, a split, and a tab, or take over ownership.
 4. When the turn finishes, the child `Stop` hook or the Pi reporter extension writes an atomic turn result file to disk.
 5. The parent receives the structured answer and a `git diff --stat` summary. Unfocused ephemeral drawers close automatically. If your cursor is inside an ephemeral worker pane when it finishes, the pane relabels to `✓ <name> [<agent>]` and stays open.
@@ -27,7 +27,7 @@ Verify these prerequisites before setup:
 
 - Node.js 26 or later
 - A local Rex server verified with `rex whoami --json`
-- One or more of `claude`, `codex`, `pi`, or `agy` on `PATH`
+- One or more of `claude`, `codex`, `pi`, `agy`, `opencode`, or `copilot` on `PATH`
 - `git`, required only when you use `--worktree` or `worktree: true`
 
 ### Setup
@@ -49,13 +49,13 @@ Verify these prerequisites before setup:
 
    Verify the install with `rex-agents --version`.
 
-2. Install the global `Stop` hooks in `~/.codex/hooks.json` for Codex and `~/.gemini/config/hooks.json` for Antigravity:
+2. Install the global completion hooks in `~/.codex/hooks.json` (Codex), `~/.gemini/config/hooks.json` (Antigravity), `~/.copilot/hooks/rex-agents.json` (Copilot CLI), and `~/.config/opencode/plugins/rex-agents.js` (OpenCode v2):
 
    ```sh
    rex-agents setup --apply
    ```
 
-   This command is idempotent. Both hooks exit immediately with status `0` unless `REX_AGENT_RUN_ID` is set in the environment. Claude Code uses an inline `--settings` hook and Pi loads `src/pi-reporter.ts` with `-e`, so neither needs global hook edits. If your project is not trusted in Codex yet, run `/hooks` in an interactive Codex session and approve the `Stop` hook. Run `rex-agents setup` at any time to print the setup guide for your machine.
+   This command is idempotent. Every hook and plugin exits immediately unless `REX_AGENT_RUN_ID` is set in the environment. Claude Code uses an inline `--settings` hook and Pi loads `src/pi-reporter.ts` with `-e`, so neither needs global hook edits. If your project is not trusted in Codex yet, run `/hooks` in an interactive Codex session and approve the `Stop` hook. Run `rex-agents setup` at any time to print the setup guide for your machine.
 
 3. Install the bundled skill:
 
@@ -202,11 +202,11 @@ rex-agents run codex --host ws --name remote-build --bg "Run the full test suite
 
 When you start the optional stdio MCP server with `rex-agents mcp` or `.mcp.json`, it exposes three tools:
 
-| Tool                 | Purpose                                                                   | Parameters                                                                                                                                                                                                                                                                |
-| -------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `rex_delegate`       | Spawn an interactive `claude`, `codex`, `pi`, or `agy` worker inside Rex. | `agent`, `task`, `name`, `lifecycle` (`ephemeral` or `persistent`), `access` (`write`, `inspect`, or `read`), `layout` (`drawer`, `split`, or `tab`), `visible`, `worktree`, `background`, `keepOpen`, `model`, `effort`, `continueFrom`, `cwd`, `timeoutSeconds`, `host` |
-| `rex_worker_send`    | Send a follow-up prompt to a warm persistent worker.                      | `worker`, `message`, `wait`, `timeoutSeconds`                                                                                                                                                                                                                             |
-| `rex_worker_control` | Manage workers or list configured remote Rex hosts.                       | `operation` (`list`, `wait`, `inspect`, `cancel`, `close`, `layout`, or `hosts`), `worker`, `workers`, `layout`, `focus`, `lines`, `timeoutSeconds`, `includeTerminal`                                                                                                    |
+| Tool                 | Purpose                                                                                          | Parameters                                                                                                                                                                                                                                                                |
+| -------------------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rex_delegate`       | Spawn an interactive `claude`, `codex`, `pi`, `agy`, `opencode`, or `copilot` worker inside Rex. | `agent`, `task`, `name`, `lifecycle` (`ephemeral` or `persistent`), `access` (`write`, `inspect`, or `read`), `layout` (`drawer`, `split`, or `tab`), `visible`, `worktree`, `background`, `keepOpen`, `model`, `effort`, `continueFrom`, `cwd`, `timeoutSeconds`, `host` |
+| `rex_worker_send`    | Send a follow-up prompt to a warm persistent worker.                                             | `worker`, `message`, `wait`, `timeoutSeconds`                                                                                                                                                                                                                             |
+| `rex_worker_control` | Manage workers or list configured remote Rex hosts.                                              | `operation` (`list`, `wait`, `inspect`, `cancel`, `close`, `layout`, or `hosts`), `worker`, `workers`, `layout`, `focus`, `lines`, `timeoutSeconds`, `includeTerminal`                                                                                                    |
 
 ## Configuration and state
 

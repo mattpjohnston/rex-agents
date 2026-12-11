@@ -6,6 +6,8 @@ export const AgentKind = Type.Union([
   Type.Literal("codex"),
   Type.Literal("pi"),
   Type.Literal("agy"),
+  Type.Literal("opencode"),
+  Type.Literal("copilot"),
 ]);
 export type AgentKind = Static<typeof AgentKind>;
 

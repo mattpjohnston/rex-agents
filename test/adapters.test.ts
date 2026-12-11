@@ -532,3 +532,112 @@ describe("remote adapter launch", () => {
     ]);
   });
 });
+
+describe("opencode adapter", () => {
+  it("launches opencode mini --standalone with plan/build access, model, session, and prompt", async () => {
+    const readSpec = await ADAPTERS.opencode.buildLaunch(
+      makeOptions({
+        agent: "opencode",
+        access: "read",
+        model: "opencode-go/deepseek-v4.1-flash",
+        continueSessionId: "ses_123",
+        prompt: "Audit diff",
+      }),
+      "/usr/local/bin/opencode",
+    );
+    expect(stripEnvPrefix(readSpec.argv).cliArgs).toEqual([
+      "/usr/local/bin/opencode",
+      "mini",
+      "--standalone",
+      "--agent",
+      "plan",
+      "--model",
+      "opencode-go/deepseek-v4.1-flash",
+      "--session",
+      "ses_123",
+      "--prompt",
+      "Audit diff",
+    ]);
+
+    const writeSpec = await ADAPTERS.opencode.buildLaunch(
+      makeOptions({ agent: "opencode", access: "write", prompt: "Fix tests" }),
+      "/usr/local/bin/opencode",
+    );
+    expect(stripEnvPrefix(writeSpec.argv).cliArgs).toEqual([
+      "/usr/local/bin/opencode",
+      "mini",
+      "--standalone",
+      "--agent",
+      "build",
+      "--prompt",
+      "Fix tests",
+    ]);
+  });
+});
+
+describe("copilot adapter", () => {
+  it("builds interactive copilot args for read, inspect, write, effort, model, and resume", async () => {
+    const readSpec = await ADAPTERS.copilot.buildLaunch(
+      makeOptions({
+        agent: "copilot",
+        access: "read",
+        model: "gpt-5.6-sol",
+        effort: "off",
+        continueSessionId: "cop-123",
+        prompt: "Review PR",
+      }),
+      "/usr/local/bin/copilot",
+    );
+    expect(stripEnvPrefix(readSpec.argv).cliArgs).toEqual([
+      "/usr/local/bin/copilot",
+      "--name",
+      "worker-alpha",
+      "--no-auto-update",
+      "--plan",
+      "--deny-tool",
+      "write",
+      "--deny-tool",
+      "shell",
+      "--model",
+      "gpt-5.6-sol",
+      "--reasoning-effort",
+      "none",
+      "--resume",
+      "cop-123",
+      "-i",
+      "Review PR",
+    ]);
+
+    const inspectSpec = await ADAPTERS.copilot.buildLaunch(
+      makeOptions({ agent: "copilot", access: "inspect", effort: "high", prompt: "Run tests" }),
+      "/usr/local/bin/copilot",
+    );
+    expect(stripEnvPrefix(inspectSpec.argv).cliArgs).toEqual([
+      "/usr/local/bin/copilot",
+      "--name",
+      "worker-alpha",
+      "--no-auto-update",
+      "--deny-tool",
+      "write",
+      "--allow-all-paths",
+      "--reasoning-effort",
+      "high",
+      "-i",
+      "Run tests",
+    ]);
+
+    const writeSpec = await ADAPTERS.copilot.buildLaunch(
+      makeOptions({ agent: "copilot", access: "write", prompt: "Implement feature" }),
+      "/usr/local/bin/copilot",
+    );
+    expect(stripEnvPrefix(writeSpec.argv).cliArgs).toEqual([
+      "/usr/local/bin/copilot",
+      "--name",
+      "worker-alpha",
+      "--no-auto-update",
+      "--allow-all",
+      "-i",
+      "Implement feature",
+    ]);
+  });
+});
