@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import { isatty } from "node:tty";
 import { handleStopHook, type HookKind } from "./hook.ts";
 import { runMcpServer } from "./mcp.ts";
 import { listRexHosts } from "./rex.ts";
@@ -16,6 +18,232 @@ import {
 } from "./runtime.ts";
 import { applyHooksSetup, defaultRepoRoot, formatSetupGuide } from "./setup.ts";
 import { AccessMode, AgentKind, EffortLevel, LayoutMode, errorText, parseSchema } from "./types.ts";
+import { PACKAGE_VERSION } from "./version.ts";
+
+export type PromptSource =
+  | { kind: "inline"; text: string }
+  | { kind: "file"; path: string }
+  | { kind: "stdin" };
+
+export interface CliIO {
+  stdinIsTTY: boolean;
+  readStdin: () => Promise<string>;
+  readFile: (path: string) => Promise<string>;
+  writeStdout: (text: string) => void;
+  writeStderr: (text: string) => void;
+}
+
+export interface CliDeps {
+  runMcpServer: typeof runMcpServer;
+  delegateWorker: typeof delegateWorker;
+  listRexHosts: typeof listRexHosts;
+  sendToWorker: typeof sendToWorker;
+  listSessionWorkers: typeof listSessionWorkers;
+  waitForWorkers: typeof waitForWorkers;
+  inspectWorker: typeof inspectWorker;
+  cancelWorker: typeof cancelWorker;
+  closeWorker: typeof closeWorker;
+  takeoverWorker: typeof takeoverWorker;
+  changeWorkerLayout: typeof changeWorkerLayout;
+  handleStopHook: typeof handleStopHook;
+  applyHooksSetup: typeof applyHooksSetup;
+  formatSetupGuide: typeof formatSetupGuide;
+  defaultRepoRoot: typeof defaultRepoRoot;
+}
+
+export type CommandName =
+  | "mcp"
+  | "run"
+  | "hosts"
+  | "send"
+  | "list"
+  | "wait"
+  | "inspect"
+  | "cancel"
+  | "close"
+  | "takeover"
+  | "layout"
+  | "hook"
+  | "setup";
+
+export const COMMAND_USAGE: Record<CommandName, string> = {
+  run: [
+    "Usage: rex-agents run <agent> [options] [task...]",
+    "",
+    "Spawn an interactive agent worker (claude|codex|pi|agy) inside Rex.",
+    "Pass the prompt inline, with --file <path> (or --file - for stdin), with --stdin,",
+    "or by piping stdin (for example with a single-quoted heredoc <<'EOF').",
+    "",
+    "Options:",
+    "  --file <path>                  Read prompt from UTF-8 file (use - for stdin)",
+    "  --stdin                        Read prompt from stdin",
+    "  --name <name>                  Short worker name",
+    "  --persistent                   Keep worker warm and idle between turns",
+    "  --access <write|inspect|read>  Sandbox access mode (default: write)",
+    "  --layout <drawer|split|tab>    Pane layout (default: drawer)",
+    "  --visible                      Open drawer expanded instead of minimized",
+    "  --worktree                     Run inside an isolated git worktree",
+    "  --bg                           Return immediately without waiting for completion",
+    "  --keep-open                    Keep terminal pane open after exit",
+    "  --model <model>                Override agent model",
+    "  --effort <level>               Effort level (off|minimal|low|medium|high|xhigh|max)",
+    "  --continue <worker>            Resume from an existing worker ID or name",
+    "  --cwd <dir>                    Working directory for the worker",
+    "  --timeout <sec>                Turn timeout in seconds",
+    "  --host <label>                 Remote Rex host label",
+    "  --json                         Output JSON",
+    "  -h, --help                     Show this help",
+  ].join("\n"),
+
+  send: [
+    "Usage: rex-agents send <worker> [options] [message...]",
+    "",
+    "Send a follow-up prompt to a persistent worker.",
+    "Pass the message inline, with --file <path> (or --file - for stdin), with --stdin,",
+    "or by piping stdin (for example with a single-quoted heredoc <<'EOF').",
+    "",
+    "Options:",
+    "  --file <path>                  Read message from UTF-8 file (use - for stdin)",
+    "  --stdin                        Read message from stdin",
+    "  --bg                           Return immediately without waiting for completion",
+    "  --timeout <sec>                Turn timeout in seconds",
+    "  --json                         Output JSON",
+    "  -h, --help                     Show this help",
+  ].join("\n"),
+
+  hosts: [
+    "Usage: rex-agents hosts [options]",
+    "",
+    "List configured remote Rex hosts.",
+    "",
+    "Options:",
+    "  --json                         Output JSON",
+    "  -h, --help                     Show this help",
+  ].join("\n"),
+
+  list: [
+    "Usage: rex-agents list [options]",
+    "",
+    "List workers in the current or specified Rex session.",
+    "",
+    "Options:",
+    "  --all                          Include finished workers",
+    "  --session <id>                 Filter by Rex session ID",
+    "  --json                         Output JSON",
+    "  -h, --help                     Show this help",
+  ].join("\n"),
+
+  wait: [
+    "Usage: rex-agents wait <worker...> [options]",
+    "",
+    "Wait for one or more workers to finish their current turn.",
+    "",
+    "Options:",
+    "  --timeout <sec>                Timeout in seconds",
+    "  --json                         Output JSON",
+    "  -h, --help                     Show this help",
+  ].join("\n"),
+
+  inspect: [
+    "Usage: rex-agents inspect <worker> [options]",
+    "",
+    "Inspect worker state, diff summary, and terminal screen tail.",
+    "",
+    "Options:",
+    "  --lines <n>                    Number of screen lines to include",
+    "  --json                         Output JSON",
+    "  -h, --help                     Show this help",
+  ].join("\n"),
+
+  cancel: [
+    "Usage: rex-agents cancel <worker> [options]",
+    "",
+    "Cancel a running worker.",
+    "",
+    "Options:",
+    "  --json                         Output JSON",
+    "  -h, --help                     Show this help",
+  ].join("\n"),
+
+  close: [
+    "Usage: rex-agents close <worker> [options]",
+    "",
+    "Close a worker pane and remove clean empty worktrees.",
+    "",
+    "Options:",
+    "  --json                         Output JSON",
+    "  -h, --help                     Show this help",
+  ].join("\n"),
+
+  takeover: [
+    "Usage: rex-agents takeover <worker> [options]",
+    "",
+    "Claim a worker pane for manual interaction.",
+    "",
+    "Options:",
+    "  --json                         Output JSON",
+    "  -h, --help                     Show this help",
+  ].join("\n"),
+
+  layout: [
+    "Usage: rex-agents layout <worker> <drawer|split|tab> [options]",
+    "",
+    "Move a worker pane to a different Rex layout.",
+    "",
+    "Options:",
+    "  --focus                        Focus the worker pane after moving",
+    "  --json                         Output JSON",
+    "  -h, --help                     Show this help",
+  ].join("\n"),
+
+  mcp: [
+    "Usage: rex-agents mcp [options]",
+    "",
+    "Start the stdio MCP server (optional fallback for sandboxed clients).",
+    "",
+    "Options:",
+    "  -h, --help                     Show this help",
+  ].join("\n"),
+
+  hook: [
+    "Usage: rex-agents hook <claude-stop|codex-stop|agy-stop>",
+    "",
+    "Handle Stop hook payload from stdin (fail-safe; always exits 0).",
+    "",
+    "Options:",
+    "  -h, --help                     Show this help",
+  ].join("\n"),
+
+  setup: [
+    "Usage: rex-agents setup [options]",
+    "",
+    "Print the setup guide or install global Codex and Antigravity Stop hooks.",
+    "",
+    "Options:",
+    "  --apply                        Install Codex and Antigravity Stop hooks",
+    "  --dry-run                      Preview hook changes without writing files",
+    "  --json                         Output JSON (with --apply)",
+    "  -h, --help                     Show this help",
+  ].join("\n"),
+};
+
+const DEFAULT_DEPS: CliDeps = {
+  runMcpServer,
+  delegateWorker,
+  listRexHosts,
+  sendToWorker,
+  listSessionWorkers,
+  waitForWorkers,
+  inspectWorker,
+  cancelWorker,
+  closeWorker,
+  takeoverWorker,
+  changeWorkerLayout,
+  handleStopHook,
+  applyHooksSetup,
+  formatSetupGuide,
+  defaultRepoRoot,
+};
 
 interface ParsedFlags {
   flags: Map<string, string | boolean>;
@@ -103,16 +331,7 @@ function intFlag(flags: Map<string, string | boolean>, name: string): number | u
   return parsed;
 }
 
-function printJson(value: unknown): void {
-  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
-}
-
-function printLine(text: string): void {
-  process.stdout.write(`${text}\n`);
-}
-
 async function readAllStdin(): Promise<string> {
-  if (process.stdin.isTTY) return "";
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) {
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
@@ -120,18 +339,112 @@ async function readAllStdin(): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+function defaultCliIO(): CliIO {
+  return {
+    stdinIsTTY: isatty(0),
+    readStdin: readAllStdin,
+    readFile: (filePath) => readFile(filePath, "utf8"),
+    writeStdout: (text) => {
+      process.stdout.write(text);
+    },
+    writeStderr: (text) => {
+      process.stderr.write(text);
+    },
+  };
+}
+
+function isCommandName(value: string): value is CommandName {
+  return Object.hasOwn(COMMAND_USAGE, value);
+}
+
+function wantsHelp(argv: readonly string[]): boolean {
+  for (const token of argv) {
+    if (token === "--") return false;
+    if (token === "--help" || token === "-h") return true;
+  }
+  return false;
+}
+
+export function resolvePromptSource(options: {
+  inlineText: string;
+  file?: string;
+  stdinFlag: boolean;
+  stdinIsTTY: boolean;
+  usageError: string;
+}): PromptSource {
+  const hasFile = options.file !== undefined;
+  const hasInline = options.inlineText.trim().length > 0;
+
+  if (hasFile && options.stdinFlag) {
+    throw new Error("Cannot combine --file with --stdin.");
+  }
+  if (hasFile && hasInline) {
+    throw new Error("Cannot combine --file with inline prompt text.");
+  }
+  if (options.stdinFlag && hasInline) {
+    throw new Error("Cannot combine --stdin with inline prompt text.");
+  }
+
+  if (hasFile) {
+    const filePath = options.file ?? "";
+    if (filePath === "-") {
+      return { kind: "stdin" };
+    }
+    if (!filePath.trim()) {
+      throw new Error("Missing file path for --file.");
+    }
+    return { kind: "file", path: filePath };
+  }
+
+  if (options.stdinFlag) {
+    return { kind: "stdin" };
+  }
+
+  if (hasInline) {
+    return { kind: "inline", text: options.inlineText };
+  }
+
+  if (!options.stdinIsTTY) {
+    return { kind: "stdin" };
+  }
+
+  throw new Error(options.usageError);
+}
+
+export async function readPrompt(
+  source: PromptSource,
+  io: CliIO,
+  usageError: string,
+): Promise<string> {
+  let raw: string;
+  switch (source.kind) {
+    case "inline":
+      raw = source.text;
+      break;
+    case "file":
+      raw = await io.readFile(source.path);
+      break;
+    case "stdin":
+      raw = await io.readStdin();
+      break;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(`Prompt must not be empty.\n${usageError}`);
+  }
+  return trimmed;
+}
+
 function usage(): string {
   return [
     "Usage: rex-agents <command> [options]",
     "",
     "Commands:",
-    "  mcp                                  Start stdio MCP server",
-    "  run <agent> <task...>                Spawn an agent worker (claude|codex|pi|agy)",
-    "    --name <name> --persistent --access <write|inspect|read> --layout <drawer|split|tab>",
-    "    --visible --worktree --bg --keep-open --model <m> --effort <level>",
-    "    --continue <worker> --cwd <dir> --timeout <sec> --host <label> --json",
-    "  hosts                                List configured remote Rex hosts (--json)",
-    "  send <worker> <message...>           Send follow-up prompt (--bg --timeout <sec> --json)",
+    "  run <agent> [task...]                Spawn an agent worker (claude|codex|pi|agy)",
+    "    --file <path> --stdin --name <name> --persistent --access <write|inspect|read>",
+    "    --layout <drawer|split|tab> --visible --worktree --bg --keep-open --model <m>",
+    "    --effort <level> --continue <worker> --cwd <dir> --timeout <sec> --host <label> --json",
+    "  send <worker> [message...]           Send follow-up prompt (--file <path> --stdin --bg --timeout <sec> --json)",
     "  list                                 List workers (--all --session <id> --json)",
     "  wait <worker...>                     Wait for workers (--timeout <sec> --json)",
     "  inspect <worker>                     Inspect worker state & screen (--lines <n> --json)",
@@ -139,21 +452,70 @@ function usage(): string {
     "  close <worker>                       Close a worker and clean up (--json)",
     "  takeover <worker>                    Claim a worker pane for manual control (--json)",
     "  layout <worker> <drawer|split|tab>   Move worker layout (--focus --json)",
-    "  hook <claude-stop|codex-stop|agy-stop>  Handle Stop hook stdin (always exits 0)",
+    "  hosts                                List configured remote Rex hosts (--json)",
     "  setup                                Print setup guide (--apply --dry-run --json)",
+    "  mcp                                  Start stdio MCP server (optional fallback)",
+    "  hook <claude-stop|codex-stop|agy-stop>  Handle Stop hook stdin (always exits 0)",
+    "  help [command]                       Show help for a command",
+    "",
+    "Global options:",
+    "  -h, --help                           Show help",
+    "  -V, --version                        Print version",
+    "",
+    "Run `rex-agents <command> --help` for command-specific options.",
   ].join("\n");
 }
 
-export async function main(argv: string[]): Promise<void> {
+export async function main(
+  argv: string[],
+  options?: { deps?: Partial<CliDeps>; io?: Partial<CliIO> },
+): Promise<void> {
+  const deps: CliDeps = { ...DEFAULT_DEPS, ...options?.deps };
+  const io: CliIO = { ...defaultCliIO(), ...options?.io };
+
+  const printJson = (value: unknown): void => {
+    io.writeStdout(`${JSON.stringify(value, null, 2)}\n`);
+  };
+  const printLine = (text: string): void => {
+    io.writeStdout(`${text}\n`);
+  };
+
   const [command, ...rest] = argv;
-  if (!command || command === "--help" || command === "-h" || command === "help") {
+  if (!command || command === "--help" || command === "-h") {
     printLine(usage());
+    return;
+  }
+
+  if (command === "--version" || command === "-V") {
+    printLine(PACKAGE_VERSION);
+    return;
+  }
+
+  if (command === "help") {
+    const target = rest[0];
+    if (!target || target === "--help" || target === "-h") {
+      printLine(usage());
+      return;
+    }
+    if (isCommandName(target)) {
+      printLine(COMMAND_USAGE[target]);
+      return;
+    }
+    throw new Error(`Unknown command: ${target}\n\n${usage()}`);
+  }
+
+  if (!isCommandName(command)) {
+    throw new Error(`Unknown command: ${command}\n\n${usage()}`);
+  }
+
+  if (wantsHelp(rest)) {
+    printLine(COMMAND_USAGE[command]);
     return;
   }
 
   switch (command) {
     case "mcp": {
-      await runMcpServer();
+      await deps.runMcpServer();
       return;
     }
 
@@ -161,6 +523,7 @@ export async function main(argv: string[]): Promise<void> {
       const { flags, positionals } = parseArgs(
         rest,
         new Set([
+          "file",
           "name",
           "access",
           "layout",
@@ -171,14 +534,24 @@ export async function main(argv: string[]): Promise<void> {
           "timeout",
           "host",
         ]),
-        new Set(["persistent", "visible", "worktree", "bg", "keep-open", "json"]),
+        new Set(["stdin", "persistent", "visible", "worktree", "bg", "keep-open", "json"]),
       );
       const [rawAgent, ...taskParts] = positionals;
-      const task = taskParts.join(" ").trim();
-      if (!rawAgent || !task) {
-        throw new Error("Usage: rex-agents run <agent> <task...>");
+      const usageError = "Usage: rex-agents run <agent> [--file <path> | --stdin | <task...>]";
+      if (!rawAgent) {
+        throw new Error(usageError);
       }
       const agent = parseSchema(AgentKind, rawAgent);
+      const file = stringFlag(flags, "file");
+      const source = resolvePromptSource({
+        inlineText: taskParts.join(" "),
+        ...(file !== undefined ? { file } : {}),
+        stdinFlag: boolFlag(flags, "stdin"),
+        stdinIsTTY: io.stdinIsTTY,
+        usageError,
+      });
+      const task = await readPrompt(source, io, usageError);
+
       const rawAccess = stringFlag(flags, "access");
       const rawLayout = stringFlag(flags, "layout");
       const rawEffort = stringFlag(flags, "effort");
@@ -189,7 +562,7 @@ export async function main(argv: string[]): Promise<void> {
       const host = stringFlag(flags, "host");
       const timeoutSeconds = numberFlag(flags, "timeout");
 
-      const report = await delegateWorker({
+      const report = await deps.delegateWorker({
         agent,
         task,
         lifecycle: boolFlag(flags, "persistent") ? "persistent" : "ephemeral",
@@ -218,7 +591,7 @@ export async function main(argv: string[]): Promise<void> {
 
     case "hosts": {
       const { flags } = parseArgs(rest, new Set(), new Set(["json"]));
-      const hosts = await listRexHosts();
+      const hosts = await deps.listRexHosts();
       if (boolFlag(flags, "json")) {
         printJson(hosts);
       } else if (hosts.length === 0) {
@@ -237,14 +610,28 @@ export async function main(argv: string[]): Promise<void> {
     }
 
     case "send": {
-      const { flags, positionals } = parseArgs(rest, new Set(["timeout"]), new Set(["bg", "json"]));
+      const { flags, positionals } = parseArgs(
+        rest,
+        new Set(["file", "timeout"]),
+        new Set(["stdin", "bg", "json"]),
+      );
       const [worker, ...messageParts] = positionals;
-      const message = messageParts.join(" ").trim();
-      if (!worker || !message) {
-        throw new Error("Usage: rex-agents send <worker> <message...>");
+      const usageError = "Usage: rex-agents send <worker> [--file <path> | --stdin | <message...>]";
+      if (!worker) {
+        throw new Error(usageError);
       }
+      const file = stringFlag(flags, "file");
+      const source = resolvePromptSource({
+        inlineText: messageParts.join(" "),
+        ...(file !== undefined ? { file } : {}),
+        stdinFlag: boolFlag(flags, "stdin"),
+        stdinIsTTY: io.stdinIsTTY,
+        usageError,
+      });
+      const message = await readPrompt(source, io, usageError);
+
       const timeoutSeconds = numberFlag(flags, "timeout");
-      const report = await sendToWorker(worker, message, {
+      const report = await deps.sendToWorker(worker, message, {
         wait: !boolFlag(flags, "bg"),
         ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
       });
@@ -259,7 +646,7 @@ export async function main(argv: string[]): Promise<void> {
     case "list": {
       const { flags } = parseArgs(rest, new Set(["session"]), new Set(["all", "json"]));
       const sessionId = stringFlag(flags, "session");
-      const workers = await listSessionWorkers({
+      const workers = await deps.listSessionWorkers({
         includeTerminal: boolFlag(flags, "all"),
         ...(sessionId !== undefined ? { sessionId } : {}),
       });
@@ -277,7 +664,7 @@ export async function main(argv: string[]): Promise<void> {
         throw new Error("Usage: rex-agents wait <worker...>");
       }
       const timeoutSeconds = numberFlag(flags, "timeout");
-      const reports = await waitForWorkers(
+      const reports = await deps.waitForWorkers(
         positionals,
         timeoutSeconds !== undefined ? { timeoutSeconds } : undefined,
       );
@@ -296,7 +683,7 @@ export async function main(argv: string[]): Promise<void> {
         throw new Error("Usage: rex-agents inspect <worker>");
       }
       const lines = intFlag(flags, "lines");
-      const result = await inspectWorker(worker, lines !== undefined ? { lines } : undefined);
+      const result = await deps.inspectWorker(worker, lines !== undefined ? { lines } : undefined);
       if (boolFlag(flags, "json")) {
         printJson(result);
         return;
@@ -309,7 +696,7 @@ export async function main(argv: string[]): Promise<void> {
       const { flags, positionals } = parseArgs(rest, new Set(), new Set(["json"]));
       const [worker] = positionals;
       if (!worker) throw new Error("Usage: rex-agents cancel <worker>");
-      const updated = await cancelWorker(worker);
+      const updated = await deps.cancelWorker(worker);
       if (boolFlag(flags, "json")) printJson(updated);
       else printLine(`Cancelled ${updated.name} (${updated.id}).`);
       return;
@@ -319,7 +706,7 @@ export async function main(argv: string[]): Promise<void> {
       const { flags, positionals } = parseArgs(rest, new Set(), new Set(["json"]));
       const [worker] = positionals;
       if (!worker) throw new Error("Usage: rex-agents close <worker>");
-      const updated = await closeWorker(worker);
+      const updated = await deps.closeWorker(worker);
       if (boolFlag(flags, "json")) printJson(updated);
       else printLine(`Closed ${updated.name} (${updated.id}) [${updated.status}].`);
       return;
@@ -329,7 +716,7 @@ export async function main(argv: string[]): Promise<void> {
       const { flags, positionals } = parseArgs(rest, new Set(), new Set(["json"]));
       const [worker] = positionals;
       if (!worker) throw new Error("Usage: rex-agents takeover <worker>");
-      const res = await takeoverWorker(worker);
+      const res = await deps.takeoverWorker(worker);
       if (boolFlag(flags, "json")) printJson(res);
       else printLine(`Worker ${res.worker.name} (${res.worker.id}): ${res.status}.`);
       return;
@@ -342,7 +729,7 @@ export async function main(argv: string[]): Promise<void> {
         throw new Error("Usage: rex-agents layout <worker> <drawer|split|tab>");
       }
       const layout = parseSchema(LayoutMode, rawLayout);
-      const updated = await changeWorkerLayout(worker, layout, {
+      const updated = await deps.changeWorkerLayout(worker, layout, {
         focus: boolFlag(flags, "focus"),
       });
       if (boolFlag(flags, "json")) printJson(updated);
@@ -358,11 +745,11 @@ export async function main(argv: string[]): Promise<void> {
           return;
         }
         const kind: HookKind = rawKind;
-        const stdinText = await readAllStdin();
-        await handleStopHook(kind, stdinText);
+        const stdinText = io.stdinIsTTY ? "" : await io.readStdin();
+        await deps.handleStopHook(kind, stdinText);
       } catch (error) {
         if (process.env.REX_AGENTS_DEBUG === "1") {
-          process.stderr.write(`rex-agents hook error: ${errorText(error)}\n`);
+          io.writeStderr(`rex-agents hook error: ${errorText(error)}\n`);
         }
       }
       return;
@@ -371,7 +758,7 @@ export async function main(argv: string[]): Promise<void> {
     case "setup": {
       const { flags } = parseArgs(rest, new Set(), new Set(["apply", "dry-run", "json"]));
       if (boolFlag(flags, "apply")) {
-        const result = await applyHooksSetup({ dryRun: boolFlag(flags, "dry-run") });
+        const result = await deps.applyHooksSetup({ dryRun: boolFlag(flags, "dry-run") });
         if (boolFlag(flags, "json")) {
           printJson(result);
         } else {
@@ -381,11 +768,8 @@ export async function main(argv: string[]): Promise<void> {
         }
         return;
       }
-      printLine(formatSetupGuide(defaultRepoRoot()));
+      printLine(deps.formatSetupGuide(deps.defaultRepoRoot()));
       return;
     }
-
-    default:
-      throw new Error(`Unknown command: ${command}\n\n${usage()}`);
   }
 }

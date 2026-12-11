@@ -28,11 +28,12 @@ import {
   isRecord,
   type WorkerRecord,
 } from "./types.ts";
+import { PACKAGE_VERSION } from "./version.ts";
 
 export const MCP_DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 const MCP_SERVER_INFO = {
   name: "rex-agents",
-  version: "0.1.0",
+  version: PACKAGE_VERSION,
 } as const;
 
 export const JSON_RPC_ERRORS = {
