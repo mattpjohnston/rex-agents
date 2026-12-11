@@ -189,6 +189,7 @@ export function formatSetupGuide(repoRoot: string): string {
   const root = resolve(repoRoot);
   const binPath = join(root, "bin", "rex-agents.mjs");
   const luaPath = join(root, "rex", "agents.lua");
+  const quotedRoot = shellQuote(root);
   const quotedBin = shellQuote(binPath);
 
   const agyMcpSnippet = JSON.stringify(
@@ -208,24 +209,16 @@ export function formatSetupGuide(repoRoot: string): string {
     "rex-agents setup guide",
     "======================",
     "",
-    "1. Install global Codex & Antigravity Stop hooks (idempotent):",
-    `   node ${quotedBin} setup --apply`,
+    "1. Put rex-agents on PATH and install global Codex & Antigravity Stop hooks (idempotent):",
+    `   cd ${quotedRoot} && pnpm add -g link:.`,
+    "   # Or install from npm: npm install -g rex-agents",
+    "   rex-agents setup --apply",
+    `   # Or without PATH: node ${quotedBin} setup --apply`,
     "",
-    "2. Register MCP server in Claude Code:",
-    `   claude mcp add --scope user rex-agents -- node ${quotedBin} mcp`,
+    "2. Install the skill:",
+    "   npx skills add mattpjohnston/rex-agents",
     "",
-    "3. Register MCP server in Codex:",
-    `   codex mcp add rex-agents -- node ${quotedBin} mcp`,
-    "",
-    "4. Register MCP server in Antigravity:",
-    `   agy mcp add rex-agents node ${quotedBin} mcp`,
-    "   Or add to ~/.gemini/config/mcp_config.json (and ~/.pi/agent/mcp.json for Pi):",
-    agyMcpSnippet
-      .split("\n")
-      .map((line) => `   ${line}`)
-      .join("\n"),
-    "",
-    "5. Add Rex cockpit actions & keybindings to ~/.config/rex/init.lua:",
+    "3. Add Rex cockpit actions & keybindings to ~/.config/rex/init.lua:",
     `   dofile(${JSON.stringify(luaPath)})`,
     '   rex.bind("ctrl+shift+d", "rex_agents_toggle_drawer")',
     '   rex.bind("ctrl+shift+a", "rex_agents_picker")',
@@ -233,5 +226,18 @@ export function formatSetupGuide(repoRoot: string): string {
     '   rex.bind("ctrl+shift+t", "rex_agents_takeover")',
     '   rex.bind("ctrl+shift+b", "rex_agents_jump_parent")',
     '   rex.bind("ctrl+shift+n", "rex_agents_next_waiting")',
+    "",
+    "4. Optional: register the stdio MCP server for sandboxed Codex or Claude Code sessions:",
+    "   Claude Code:",
+    `   claude mcp add --scope user rex-agents -- node ${quotedBin} mcp`,
+    "   Codex:",
+    `   codex mcp add rex-agents -- node ${quotedBin} mcp`,
+    "   Antigravity:",
+    `   agy mcp add rex-agents node ${quotedBin} mcp`,
+    "   Or add to ~/.gemini/config/mcp_config.json (and ~/.pi/agent/mcp.json for Pi):",
+    agyMcpSnippet
+      .split("\n")
+      .map((line) => `   ${line}`)
+      .join("\n"),
   ].join("\n");
 }

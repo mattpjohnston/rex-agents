@@ -1,12 +1,12 @@
 # rex-agents
 
-`rex-agents` is a CLI, stdio MCP server, and Rex Lua toolkit for [Rex](https://www.superlogical.com/rex). It lets Claude Code, Codex, Pi, and Antigravity spawn, steer, and coordinate each other as real interactive sessions inside Rex. Every worker uses your local CLI authentication and subscriptions.
+`rex-agents` is a CLI, agent skill, optional stdio MCP server, and Rex Lua toolkit for [Rex](https://www.superlogical.com/rex). It lets Claude Code, Codex, Pi, and Antigravity spawn, steer, and coordinate each other as real interactive sessions inside Rex. Every worker uses your local CLI authentication and subscriptions.
 
 ## How it works
 
 A parent agent delegates work through a local Rex server in five steps:
 
-1. The parent calls an MCP tool or a `rex-agents` CLI command.
+1. The parent runs a `rex-agents` CLI command, or calls an optional MCP tool in a sandboxed client.
 2. `rex-agents` launches `claude`, `codex`, `pi`, or `agy` as an interactive CLI inside Rex. By default, the worker opens in a minimized floating drawer attached to the parent window so the parent terminal does not reflow.
 3. While the worker runs, you can open the drawer with one key and type into the session. You can also switch the pane between a drawer, a split, and a tab, or take over ownership.
 4. When the turn finishes, the child `Stop` hook or the Pi reporter extension writes an atomic turn result file to disk.
@@ -15,8 +15,8 @@ A parent agent delegates work through a local Rex server in five steps:
 ## Core workflows
 
 - **Ephemeral cross-model delegation.** Run a single turn in another model for code review, debugging, or research. `rex-agents` returns the final answer and `git diff --stat`, then closes the pane when it is unfocused.
-- **Persistent workers.** Pass `--persistent` or `lifecycle: "persistent"` to keep a worker warm and idle between turns. Send follow-up prompts with `send` or `rex_worker_send`. `rex-agents` delivers follow-ups through `codex queue` for Codex workers and bracketed paste for other CLIs. If the pane exited, `rex-agents` resumes the session automatically.
-- **Parallel git worktree writers.** Pass `--worktree` or `worktree: true` to isolate each writer at `<repo>.worktrees/<name>-<id>` on branch `rex-agent/<name>-<id>`. `rex-agents` removes clean empty worktrees automatically on close. Worktrees with commits or uncommitted changes stay on disk with a `git diff --stat` summary.
+- **Persistent workers.** Pass `--persistent` on the CLI, or `lifecycle: "persistent"` in MCP, to keep a worker warm and idle between turns. Send follow-up prompts with `rex-agents send` or `rex_worker_send`. `rex-agents` delivers follow-ups through `codex queue` for Codex workers and bracketed paste for other CLIs. If the pane exited, `rex-agents` resumes the session automatically.
+- **Parallel git worktree writers.** Pass `--worktree` on the CLI, or `worktree: true` in MCP, to isolate each writer at `<repo>.worktrees/<name>-<id>` on branch `rex-agent/<name>-<id>`. `rex-agents` removes clean empty worktrees automatically on close. Worktrees with commits or uncommitted changes stay on disk with a `git diff --stat` summary.
 - **Remote Rex hosts.** Offload workers to any host configured in `rex hosts`. Pass `--host <label>` on the CLI or `host` in `rex_delegate`. List available hosts with `rex-agents hosts` or `rex_worker_control`.
 
 ## Requirements and setup
@@ -32,44 +32,32 @@ Verify these prerequisites before setup:
 
 ### Setup
 
-Run these commands from the `rex-agents` repository root. Replace `/path/to/rex-agents` with your clone path.
+1. Install the `rex-agents` CLI on `PATH`.
 
-1. Install dependencies:
+   From npm:
+
+   ```sh
+   npm install -g rex-agents
+   ```
+
+   Or from a local clone:
 
    ```sh
    pnpm install
+   pnpm add -g link:.
    ```
+
+   Verify the install with `rex-agents --version`.
 
 2. Install the global `Stop` hooks in `~/.codex/hooks.json` for Codex and `~/.gemini/config/hooks.json` for Antigravity:
 
    ```sh
-   node bin/rex-agents.mjs setup --apply
+   rex-agents setup --apply
    ```
 
-   This command is idempotent. Both hooks exit immediately with status `0` unless `REX_AGENT_RUN_ID` is set in the environment. Claude Code uses an inline `--settings` hook and Pi loads `src/pi-reporter.ts` with `-e`, so neither needs global hook edits. If your project is not trusted in Codex yet, run `/hooks` in an interactive Codex session and approve the `Stop` hook. Run `node bin/rex-agents.mjs setup` at any time to print the setup guide for your machine.
+   This command is idempotent. Both hooks exit immediately with status `0` unless `REX_AGENT_RUN_ID` is set in the environment. Claude Code uses an inline `--settings` hook and Pi loads `src/pi-reporter.ts` with `-e`, so neither needs global hook edits. If your project is not trusted in Codex yet, run `/hooks` in an interactive Codex session and approve the `Stop` hook. Run `rex-agents setup` at any time to print the setup guide for your machine.
 
-3. Register the stdio MCP server in each parent CLI you use:
-
-   ```sh
-   claude mcp add --scope user rex-agents -- node /path/to/rex-agents/bin/rex-agents.mjs mcp
-   codex mcp add rex-agents -- node /path/to/rex-agents/bin/rex-agents.mjs mcp
-   agy mcp add rex-agents node /path/to/rex-agents/bin/rex-agents.mjs mcp
-   ```
-
-   For Pi, add the server entry to `~/.pi/agent/mcp.json`:
-
-   ```json
-   {
-     "mcpServers": {
-       "rex-agents": {
-         "command": "node",
-         "args": ["/path/to/rex-agents/bin/rex-agents.mjs", "mcp"]
-       }
-     }
-   }
-   ```
-
-4. Install the bundled skill:
+3. Install the bundled skill:
 
    ```sh
    npx skills add mattpjohnston/rex-agents
@@ -77,7 +65,7 @@ Run these commands from the `rex-agents` repository root. Replace `/path/to/rex-
 
    The repository root also ships `plugin.json` and `.mcp.json` for plugin-aware agent clients.
 
-5. Add the Rex Lua actions, direct chords, `agents` one-shot key mode, and guarded session resume trust rules to `~/.config/rex/init.lua`:
+4. Add the Rex Lua actions, direct chords, `agents` one-shot key mode, and guarded session resume trust rules to `~/.config/rex/init.lua`. Run `rex-agents setup` to print the exact `dofile` path for your clone or global install:
 
    ```lua
    dofile("/path/to/rex-agents/rex/agents.lua")
@@ -119,7 +107,80 @@ Run these commands from the `rex-agents` repository root. Replace `/path/to/rex-
    rex config reload
    ```
 
+5. Register the optional stdio MCP server fallback.
+
+   Skip this step when your parent agents run `rex-agents` directly from bash. Enable the MCP fallback when a client runs bash inside a sandbox that blocks access to Rex or `~/.local/state/rex-agents`, or when a plugin install does not place `rex-agents` on `PATH`.
+
+   ```sh
+   claude mcp add --scope user rex-agents -- node /path/to/rex-agents/bin/rex-agents.mjs mcp
+   codex mcp add rex-agents -- node /path/to/rex-agents/bin/rex-agents.mjs mcp
+   agy mcp add rex-agents node /path/to/rex-agents/bin/rex-agents.mjs mcp
+   ```
+
+   For Pi, add the server entry to `~/.pi/agent/mcp.json`:
+
+   ```json
+   {
+     "mcpServers": {
+       "rex-agents": {
+         "command": "node",
+         "args": ["/path/to/rex-agents/bin/rex-agents.mjs", "mcp"]
+       }
+     }
+   }
+   ```
+
 ## Using rex-agents
+
+### CLI commands and prompt input
+
+Run `rex-agents --help` for the command summary, or `rex-agents <command> --help` for flags on a specific subcommand.
+
+Both `rex-agents run` and `rex-agents send` accept prompt text in four ways:
+
+- Inline positional arguments for short prompts.
+- Piped stdin with a single-quoted heredoc `<<'EOF'` for multi-line prompts or prompts that contain quotes, backticks, or `$` variables.
+- `--file <path>` to read a UTF-8 prompt file, or `--file -` to read stdin explicitly.
+- `--stdin` to force reading from stdin.
+
+Run an ephemeral cross-model review with a single-quoted heredoc:
+
+```sh
+rex-agents run codex --name review --access read <<'EOF'
+Review the current diff for race conditions.
+Check `$HOME` path handling and backtick quoting.
+EOF
+```
+
+Run a review from a prompt file:
+
+```sh
+rex-agents run claude --name audit --access read --file /tmp/review-prompt.md
+```
+
+Start a persistent worker in an isolated git worktree and send a follow-up prompt:
+
+```sh
+rex-agents run claude --name backend --persistent --worktree --bg "Implement the webhook handler"
+rex-agents send backend <<'EOF'
+Add unit tests for signature verification and invalid timestamps.
+EOF
+```
+
+Switch a live worker between layouts, inspect its state and screen tail, and close it:
+
+```sh
+rex-agents layout backend split --focus
+rex-agents inspect backend
+rex-agents close backend
+```
+
+List configured remote Rex hosts and spawn a background worker on a remote host:
+
+```sh
+rex-agents hosts
+rex-agents run codex --host ws --name remote-build --bg "Run the full test suite"
+```
 
 ### Rex keybindings
 
@@ -135,45 +196,15 @@ Run these commands from the `rex-agents` repository root. Replace `/path/to/rex-
 | `rex_agents_jump_parent`   | `ctrl+shift+b` | `agents/b`   | Focus the parent agent pane from a worker pane.                                                             |
 | `rex_agents_next_waiting`  | `ctrl+shift+n` | `agents/n`   | Focus the oldest blocked terminal across all Rex sessions and expand minimized drawers.                     |
 
-### MCP tools
+### Optional MCP tools
 
-Start the stdio MCP server with `node bin/rex-agents.mjs mcp`. It exposes three tools:
+When you start the optional stdio MCP server with `rex-agents mcp` or `.mcp.json`, it exposes three tools:
 
 | Tool                 | Purpose                                                                   | Parameters                                                                                                                                                                                                                                                                |
 | -------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `rex_delegate`       | Spawn an interactive `claude`, `codex`, `pi`, or `agy` worker inside Rex. | `agent`, `task`, `name`, `lifecycle` (`ephemeral` or `persistent`), `access` (`write`, `inspect`, or `read`), `layout` (`drawer`, `split`, or `tab`), `visible`, `worktree`, `background`, `keepOpen`, `model`, `effort`, `continueFrom`, `cwd`, `timeoutSeconds`, `host` |
 | `rex_worker_send`    | Send a follow-up prompt to a warm persistent worker.                      | `worker`, `message`, `wait`, `timeoutSeconds`                                                                                                                                                                                                                             |
 | `rex_worker_control` | Manage workers or list configured remote Rex hosts.                       | `operation` (`list`, `wait`, `inspect`, `cancel`, `close`, `layout`, or `hosts`), `worker`, `workers`, `layout`, `focus`, `lines`, `timeoutSeconds`, `includeTerminal`                                                                                                    |
-
-### CLI examples
-
-Run an ephemeral cross-model review in a minimized floating drawer:
-
-```sh
-node bin/rex-agents.mjs run codex --name review --access read "Review the current diff for race conditions"
-```
-
-Start a persistent worker in an isolated git worktree and send a follow-up prompt:
-
-```sh
-node bin/rex-agents.mjs run claude --name backend --persistent --worktree --bg "Implement the webhook handler"
-node bin/rex-agents.mjs send backend "Add unit tests for signature verification"
-```
-
-Switch a live worker between layouts, inspect its state and screen tail, and close it:
-
-```sh
-node bin/rex-agents.mjs layout backend split --focus
-node bin/rex-agents.mjs inspect backend
-node bin/rex-agents.mjs close backend
-```
-
-List configured remote Rex hosts and spawn a background worker on a remote host:
-
-```sh
-node bin/rex-agents.mjs hosts
-node bin/rex-agents.mjs run codex --host ws --name remote-build --bg "Run the full test suite"
-```
 
 ## Configuration and state
 

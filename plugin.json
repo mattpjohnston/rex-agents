@@ -9,5 +9,15 @@
   "homepage": "https://github.com/mattpjohnston/rex-agents",
   "repository": "https://github.com/mattpjohnston/rex-agents",
   "license": "MIT",
-  "keywords": ["rex", "agents", "mcp", "claude-code", "codex", "pi", "antigravity", "worktree"]
+  "keywords": [
+    "rex",
+    "agents",
+    "cli",
+    "mcp",
+    "claude-code",
+    "codex",
+    "pi",
+    "antigravity",
+    "worktree"
+  ]
 }

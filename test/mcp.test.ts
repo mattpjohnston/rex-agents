@@ -12,6 +12,7 @@ import {
 } from "../src/mcp.ts";
 import { applyHooksSetup, formatSetupGuide } from "../src/setup.ts";
 import type { TurnResult, WorkerRecord } from "../src/types.ts";
+import { PACKAGE_VERSION } from "../src/version.ts";
 
 function makeWorker(overrides: Partial<WorkerRecord> = {}): WorkerRecord {
   const now = 1_700_000_000_000;
@@ -135,7 +136,7 @@ describe("MCP stdio JSON-RPC server", () => {
       result: {
         protocolVersion: "2024-11-05",
         capabilities: { tools: {} },
-        serverInfo: { name: "rex-agents", version: "0.1.0" },
+        serverInfo: { name: "rex-agents", version: PACKAGE_VERSION },
       },
     });
 
@@ -550,8 +551,14 @@ describe("setup helper", () => {
     );
   });
 
-  it("formats setup guide with Claude, Codex, Antigravity, and Rex snippets", () => {
+  it("formats CLI-first setup guide with skill, Rex, and optional MCP snippets", () => {
     const guide = formatSetupGuide("/Users/example/rex-agents");
+    expect(guide).toContain("cd /Users/example/rex-agents && pnpm add -g link:.");
+    expect(guide).toContain("npm install -g rex-agents");
+    expect(guide).toContain("rex-agents setup --apply");
+    expect(guide).toContain("node /Users/example/rex-agents/bin/rex-agents.mjs setup --apply");
+    expect(guide).toContain("npx skills add mattpjohnston/rex-agents");
+    expect(guide).toContain("Optional: register the stdio MCP server");
     expect(guide).toContain(
       "claude mcp add --scope user rex-agents -- node /Users/example/rex-agents/bin/rex-agents.mjs mcp",
     );

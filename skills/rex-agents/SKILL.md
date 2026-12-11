@@ -5,41 +5,64 @@ description: Delegate tasks across Claude Code, Codex, Pi, and Antigravity insid
 
 # Rex agents
 
-Use the `rex-agents` MCP tools (`rex_delegate`, `rex_worker_send`, and `rex_worker_control`) to spawn, steer, inspect, and close interactive `claude`, `codex`, `pi`, and `agy` workers inside Rex.
+Use the `rex-agents` CLI to spawn, steer, inspect, and close interactive `claude`, `codex`, `pi`, and `agy` workers inside Rex. Run `rex-agents <command> --help` to check command flags.
 
-## Native subagents or `rex_delegate`
+## CLI first and MCP fallback
+
+Use the `rex-agents` CLI commands `run`, `send`, `list`, `wait`, `inspect`, `cancel`, `close`, `layout`, and `hosts` whenever `rex-agents` is on `PATH` and bash can reach Rex.
+
+Pass multi-line prompts or prompts with code, quotes, backticks, or `$` variables through a single-quoted heredoc `<<'EOF'` or `--file <path>`. A single-quoted heredoc prevents shell variable expansion and quote breakage.
+
+```sh
+rex-agents run codex --name review --access read <<'EOF'
+Review the current diff for race conditions.
+Check `$HOME` path handling and backtick quoting.
+EOF
+
+rex-agents send backend <<'EOF'
+Add unit tests for signature verification.
+EOF
+
+rex-agents run claude --name audit --access read --file /tmp/prompt.md
+```
+
+Fall back to the `rex-agents` MCP tools `rex_delegate`, `rex_worker_send`, and `rex_worker_control` when `rex-agents` is not on `PATH`, or when the shell sandbox blocks access to Rex or `~/.local/state/rex-agents`.
+
+## Native subagents or `rex-agents`
 
 Use native subagents for fast, read-only, same-model lookups that finish under 30 seconds.
 
-Use `rex_delegate` when the task needs one of these capabilities:
+Use `rex-agents` when the task needs one of these capabilities:
 
-- Cross-model work, such as asking Codex to review changes from Claude or Antigravity, or the reverse.
+- Cross-model work, such as when you ask Codex to review changes from Claude or Antigravity, or the reverse.
 - Long tasks that the user wants to watch or steer in Rex.
 - Parallel writers that need isolated git worktrees.
 - Execution on a configured remote Rex host.
 
 ## Ephemeral and persistent workers
 
-Leave `lifecycle` at its default value of `"ephemeral"` for single-turn tasks. An ephemeral worker returns its result and closes its drawer when that drawer is unfocused.
+Omit `--persistent` for single-turn tasks. An ephemeral worker returns its result and closes its drawer when that drawer is unfocused.
 
-Set `lifecycle: "persistent"` for multi-turn workflows that need follow-up turns. Give each persistent worker a short role name such as `backend`, `frontend`, or `reviewer`.
+Pass `--persistent` for multi-turn workflows that need follow-up turns. In MCP, set `lifecycle: "persistent"`. Give each persistent worker a short role name such as `backend`, `frontend`, or `reviewer` with `--name <name>`.
 
-Send follow-up prompts to an active persistent worker with `rex_worker_send`. Close the worker with `rex_worker_control(operation="close")` when the workflow finishes.
+Send follow-up prompts to an active persistent worker with `rex-agents send <worker>`, or `rex_worker_send` in MCP. Close the worker with `rex-agents close <worker>`, or `rex_worker_control` with `operation: "close"`, when the workflow finishes.
 
-Use `rex_worker_control` with `list`, `wait`, `inspect`, `cancel`, `close`, or `layout` to manage running workers.
+Manage active workers with `rex-agents list`, `rex-agents wait`, `rex-agents inspect`, `rex-agents cancel`, `rex-agents close`, and `rex-agents layout`.
+
+For parallel writers or long tasks that may exceed a shell tool timeout, pass `--bg` to `rex-agents run` or `rex-agents send`, then collect results with `rex-agents wait <worker...>`.
 
 ## Safety rules
 
-- Pass `worktree: true` whenever two write workers target the same git repository.
-- Pass `access: "read"` or `access: "inspect"` for reviews, research, and audits.
+- Pass `--worktree` on the CLI, or `worktree: true` in MCP, whenever two write workers target the same git repository.
+- Pass `--access read` or `--access inspect` on the CLI, or `access: "read"` or `access: "inspect"` in MCP, for reviews, research, and audits.
 - Respect the user's configured models and local CLI subscriptions.
 
 ## Quiet layout by default
 
-Leave `layout` and `visible` unset unless the user asks for splits, tabs, or immediate visibility. Workers default to a minimized `"drawer"` layout that does not reflow the parent terminal when it opens or closes.
+Omit `--layout` and `--visible` unless the user asks for splits, tabs, or immediate visibility. Workers default to a minimized drawer layout that does not reflow the parent terminal when it opens or closes.
 
-Pass `layout: "split"`, `layout: "tab"`, or `visible: true` only when the user requests that layout or visibility.
+Pass `--layout split`, `--layout tab`, or `--visible` only when the user requests that layout or visibility. In MCP, pass `layout` or `visible` under the same rule.
 
 ## Remote Rex hosts
 
-To run a worker on a remote Rex host, list available targets with `rex_worker_control(operation="hosts")`. Then pass `host`, such as `"ws"`, to `rex_delegate`.
+To run a worker on a remote Rex host, list available targets with `rex-agents hosts`, or `rex_worker_control` with `operation: "hosts"`. Then pass `--host <label>`, such as `--host ws`, to `rex-agents run`, or pass `host` to `rex_delegate`.
