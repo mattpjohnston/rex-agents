@@ -1,5 +1,5 @@
 import { watch, type FSWatcher } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { settleBackgroundTurn, type TurnOutcomeReport } from "./runtime.ts";
 import { listWorkers, readTurnPointer, stateDir, workerPaths } from "./store.ts";
@@ -7,6 +7,8 @@ import { isRecord, isTerminalStatus } from "./types.ts";
 
 const DELIVERED_ENTRY_TYPE = "rex-agents-delivered";
 const CUSTOM_MESSAGE_TYPE = "rex-agent-result";
+const ROOT_WATCH_DEBOUNCE_MS = 120;
+const WORKER_ID_RE = /^[a-f0-9]{12,40}$/;
 
 interface PiSessionEntry {
   type?: string;
@@ -54,6 +56,11 @@ export interface PiWatchDeps {
   settleTurn?: (workerId: string, seq: number) => Promise<TurnOutcomeReport | null>;
 }
 
+interface WorkerWatchHandles {
+  dirWatcher: FSWatcher | null;
+  turnsWatcher: FSWatcher | null;
+}
+
 function deliveryKey(workerId: string, seq: number): string {
   return `${workerId}:${seq}`;
 }
@@ -84,41 +91,71 @@ export function createPiWatchExtension(deps: PiWatchDeps = {}): (pi: PiWatchExte
 
     let delivered = new Set<string>();
     const inFlight = new Set<string>();
-    const workerWatchers = new Map<string, FSWatcher>();
+    const workerWatchers = new Map<string, WorkerWatchHandles>();
     let rootWatcher: FSWatcher | null = null;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     let scanning = false;
     let scanQueued = false;
     let stopped = false;
 
     const closeAllWatchers = () => {
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
       rootWatcher?.close();
       rootWatcher = null;
-      for (const watcher of workerWatchers.values()) {
-        watcher.close();
+      for (const handles of workerWatchers.values()) {
+        handles.dirWatcher?.close();
+        handles.turnsWatcher?.close();
       }
       workerWatchers.clear();
     };
 
-    const watchWorkerTurns = (workerId: string) => {
-      if (stopped || workerWatchers.has(workerId)) return;
-      try {
-        const watcher = watch(workerPaths(workerId).turnsDir, () => {
-          scheduleScan();
-        });
-        watcher.on("error", () => {
-          workerWatchers.delete(workerId);
-        });
-        workerWatchers.set(workerId, watcher);
-      } catch {
-        return;
-      }
+    const stopWatchingWorker = (workerId: string) => {
+      const handles = workerWatchers.get(workerId);
+      if (!handles) return;
+      handles.dirWatcher?.close();
+      handles.turnsWatcher?.close();
+      workerWatchers.delete(workerId);
     };
 
-    const stopWatchingWorker = (workerId: string) => {
-      const watcher = workerWatchers.get(workerId);
-      if (!watcher) return;
-      watcher.close();
-      workerWatchers.delete(workerId);
+    const ensureWorkerWatch = (workerId: string) => {
+      if (stopped || !WORKER_ID_RE.test(workerId)) return;
+      const paths = workerPaths(workerId);
+      const existing = workerWatchers.get(workerId) ?? { dirWatcher: null, turnsWatcher: null };
+
+      if (!existing.dirWatcher) {
+        try {
+          const w = watch(paths.dir, () => {
+            scheduleScan();
+          });
+          w.on("error", () => {
+            existing.dirWatcher = null;
+          });
+          existing.dirWatcher = w;
+        } catch {
+          existing.dirWatcher = null;
+        }
+      }
+
+      if (!existing.turnsWatcher) {
+        try {
+          const w = watch(paths.turnsDir, () => {
+            scheduleScan();
+          });
+          w.on("error", () => {
+            existing.turnsWatcher = null;
+          });
+          existing.turnsWatcher = w;
+        } catch {
+          existing.turnsWatcher = null;
+        }
+      }
+
+      if (existing.dirWatcher || existing.turnsWatcher) {
+        workerWatchers.set(workerId, existing);
+      }
     };
 
     const deliverReport = (key: string, report: TurnOutcomeReport) => {
@@ -160,7 +197,20 @@ export function createPiWatchExtension(deps: PiWatchDeps = {}): (pi: PiWatchExte
           if (stopped) return;
 
           const workers = await listWorkers();
+          const knownIds = new Set(workers.map((w) => w.id));
           const activeIds = new Set<string>();
+
+          // Attach dir watchers to newly created worker directories before worker.json lands
+          // so non-recursive Linux inotify never misses turn.json or turns/<seq>-result.json.
+          const rootEntries = await readdir(join(stateDir(), "workers")).catch(
+            () => [] as string[],
+          );
+          for (const entry of rootEntries) {
+            if (WORKER_ID_RE.test(entry) && !knownIds.has(entry)) {
+              activeIds.add(entry);
+              ensureWorkerWatch(entry);
+            }
+          }
 
           for (const worker of workers) {
             if (worker.parentBlockId !== parentBlockId) continue;
@@ -179,7 +229,7 @@ export function createPiWatchExtension(deps: PiWatchDeps = {}): (pi: PiWatchExte
                 stopWatchingWorker(worker.id);
               } else if (!isTerminalStatus(worker.status)) {
                 activeIds.add(worker.id);
-                watchWorkerTurns(worker.id);
+                ensureWorkerWatch(worker.id);
               }
             } finally {
               inFlight.delete(key);
@@ -204,14 +254,26 @@ export function createPiWatchExtension(deps: PiWatchDeps = {}): (pi: PiWatchExte
       void runScan();
     };
 
+    const scheduleDebouncedScan = () => {
+      if (stopped) return;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        scheduleScan();
+      }, ROOT_WATCH_DEBOUNCE_MS);
+    };
+
     const startRootWatch = async () => {
       if (stopped || rootWatcher) return;
       const rootDir = join(stateDir(), "workers");
       try {
         await mkdir(rootDir, { recursive: true, mode: 0o700 });
         if (stopped) return;
-        rootWatcher = watch(rootDir, () => {
-          scheduleScan();
+        rootWatcher = watch(rootDir, (_event, filename) => {
+          if (typeof filename === "string" && WORKER_ID_RE.test(filename)) {
+            ensureWorkerWatch(filename);
+          }
+          scheduleDebouncedScan();
         });
         rootWatcher.on("error", () => {
           rootWatcher = null;

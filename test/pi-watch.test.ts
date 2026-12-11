@@ -214,4 +214,54 @@ describe("pi-watch extension", () => {
 
     await h.emit("session_shutdown");
   });
+
+  it("picks up a --bg worker created after session_start even when mkdir precedes worker.json", async () => {
+    const lateId = "1122334455667788";
+    const h = createHarness();
+    let resultReady = false;
+
+    createPiWatchExtension({
+      parentBlockId: "block-parent",
+      isWorkerChild: false,
+      settleTurn: async (workerId, seq) => {
+        if (!resultReady) return null;
+        const w = makeWorker({ id: workerId, name: "late-worker", status: "completed" });
+        return {
+          worker: w,
+          result: makeResult(workerId, seq, "Late worker done."),
+          formatted: "Worker late-worker [codex] completed:\nLate worker done.",
+        };
+      },
+    })(h.api);
+
+    await h.emit("session_start");
+    expect(h.messages).toHaveLength(0);
+
+    // Simulate non-recursive watcher race: directory appears before worker.json and result.json.
+    await ensurePrivateDir(workerPaths(lateId).turnsDir);
+    await new Promise((r) => setTimeout(r, 40));
+
+    await writeWorker(makeWorker({ id: lateId, name: "late-worker", status: "working" }));
+    await writeTurnPointer(lateId, {
+      seq: 1,
+      startedAt: Date.now(),
+      promptFile: workerPaths(lateId).turnPrompt(1),
+      background: true,
+    });
+    await new Promise((r) => setTimeout(r, 180));
+    expect(h.messages).toHaveLength(0);
+
+    resultReady = true;
+    await writeTurnResultOnce(makeResult(lateId, 1, "Late worker done."));
+
+    const deadline = Date.now() + 2000;
+    while (h.messages.length === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+
+    expect(h.messages).toHaveLength(1);
+    expect(h.messages[0]?.message.content).toContain("Late worker done.");
+
+    await h.emit("session_shutdown");
+  });
 });
