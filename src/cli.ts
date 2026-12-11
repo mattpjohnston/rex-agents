@@ -217,10 +217,10 @@ export const COMMAND_USAGE: Record<CommandName, string> = {
   setup: [
     "Usage: rex-agents setup [options]",
     "",
-    "Print the setup guide or install global Codex and Antigravity Stop hooks.",
+    "Print the setup guide or install global Codex, Antigravity, Copilot, and OpenCode hooks.",
     "",
     "Options:",
-    "  --apply                        Install Codex and Antigravity Stop hooks",
+    "  --apply                        Install Codex, Antigravity, Copilot, and OpenCode hooks",
     "  --dry-run                      Preview hook changes without writing files",
     "  --json                         Output JSON (with --apply)",
     "  -h, --help                     Show this help",

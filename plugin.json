@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "rex-agents",
   "version": "0.2.0",
-  "description": "Spawn, steer, and orchestrate interactive Claude Code, Codex, Pi, and Antigravity sessions inside Rex.",
+  "description": "Spawn, steer, and orchestrate interactive Claude Code, Codex, Pi, Antigravity, OpenCode, and Copilot CLI sessions inside Rex.",
   "author": {
     "name": "Matthew Johnston"
   },
@@ -12,12 +12,15 @@
   "keywords": [
     "rex",
     "agents",
+    "subagents",
     "cli",
     "mcp",
     "claude-code",
     "codex",
     "pi",
     "antigravity",
+    "opencode",
+    "copilot-cli",
     "worktree"
   ]
 }
