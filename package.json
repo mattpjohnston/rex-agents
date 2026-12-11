@@ -2,6 +2,18 @@
   "name": "rex-agents",
   "version": "0.2.0",
   "description": "Cross-agent runtime for spawning, steering, and orchestrating interactive CLI agents (Claude Code, Codex, Pi, Antigravity) inside Rex",
+  "keywords": [
+    "agents",
+    "antigravity",
+    "claude-code",
+    "cli",
+    "codex",
+    "multi-agent",
+    "pi",
+    "pi-package",
+    "rex",
+    "subagents"
+  ],
   "homepage": "https://github.com/mattpjohnston/rex-agents#readme",
   "bugs": "https://github.com/mattpjohnston/rex-agents/issues",
   "license": "MIT",
@@ -42,5 +54,10 @@
   "engines": {
     "node": ">=26"
   },
-  "packageManager": "pnpm@12.26.0"
+  "packageManager": "pnpm@12.26.0",
+  "pi": {
+    "extensions": [
+      "./src/pi-watch.ts"
+    ]
+  }
 }

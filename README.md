@@ -107,7 +107,9 @@ Verify these prerequisites before setup:
    rex config reload
    ```
 
-5. Register the optional stdio MCP server fallback.
+5. Optional: enable hands-free `--bg` completion push-back inside Pi without adding any tool schemas by adding `rex-agents` (or your local clone path) to `~/.pi/agent/settings.json` `packages`. The bundled `src/pi-watch.ts` extension registers zero tools, watches `~/.local/state/rex-agents/workers` only while a background turn for the current Rex pane is running, and delivers finished results as a Pi follow-up message.
+
+6. Register the optional stdio MCP server fallback.
 
    Skip this step when your parent agents run `rex-agents` directly from bash. Enable the MCP fallback when a client runs bash inside a sandbox that blocks access to Rex or `~/.local/state/rex-agents`, or when a plugin install does not place `rex-agents` on `PATH`.
 

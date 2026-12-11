@@ -130,6 +130,7 @@ export const TurnPointerSchema = Type.Object({
   seq: Type.Integer({ minimum: 1 }),
   startedAt: Type.Number(),
   promptFile: Type.String(),
+  background: Type.Optional(Type.Boolean()),
 });
 export type TurnPointer = Static<typeof TurnPointerSchema>;
 

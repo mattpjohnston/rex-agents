@@ -36,6 +36,7 @@ import {
   readTurnPointer,
   readTurnResult,
   readWorker,
+  readWorkerOrNull,
   workerPaths,
   writeTurnPointer,
   writeTurnResultOnce,
@@ -987,7 +988,12 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
   const now = Date.now();
   const promptFile = paths.turnPrompt(1);
   await atomicWriteText(promptFile, task);
-  await writeTurnPointer(id, { seq: 1, startedAt: now, promptFile });
+  await writeTurnPointer(id, {
+    seq: 1,
+    startedAt: now,
+    promptFile,
+    background: input.background === true,
+  });
 
   const parentWorkerId = process.env.REX_AGENT_RUN_ID?.trim() || null;
 
@@ -1127,7 +1133,12 @@ export async function sendToWorker(
   const promptFile = paths.turnPrompt(nextSeq);
   const now = Date.now();
   await atomicWriteText(promptFile, body);
-  await writeTurnPointer(worker.id, { seq: nextSeq, startedAt: now, promptFile });
+  await writeTurnPointer(worker.id, {
+    seq: nextSeq,
+    startedAt: now,
+    promptFile,
+    background: options?.wait === false,
+  });
 
   const rollback = async () => {
     if (previousPointer) {
@@ -1244,6 +1255,24 @@ export async function waitForWorkers(
     targets.map((w) => waitForWorkerTurn(w, w.turnSeq, options?.timeoutSeconds)),
   );
   return outcomes.map((outcome) => buildReport(outcome.worker, outcome.result));
+}
+
+export async function settleBackgroundTurn(
+  workerId: string,
+  targetSeq: number,
+): Promise<TurnOutcomeReport | null> {
+  const fresh = await readWorkerOrNull(workerId);
+  if (!fresh) return null;
+  const result = await readTurnResult(fresh.id, targetSeq);
+  if (!result && !isTerminalStatus(fresh.status)) {
+    return null;
+  }
+  const reconciled = await reconcileWorker(fresh);
+  if (result && ACTIVE_SLOT_STATUSES.has(reconciled.status)) {
+    const finalized = await finalizeTurn(reconciled, result);
+    return buildReport(finalized, result);
+  }
+  return buildReport(reconciled, result);
 }
 
 export async function listSessionWorkers(options?: {

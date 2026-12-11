@@ -1,0 +1,250 @@
+import { watch, type FSWatcher } from "node:fs";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { settleBackgroundTurn, type TurnOutcomeReport } from "./runtime.ts";
+import { listWorkers, readTurnPointer, stateDir, workerPaths } from "./store.ts";
+import { isRecord, isTerminalStatus } from "./types.ts";
+
+const DELIVERED_ENTRY_TYPE = "rex-agents-delivered";
+const CUSTOM_MESSAGE_TYPE = "rex-agent-result";
+
+interface PiSessionEntry {
+  type?: string;
+  customType?: string;
+  data?: unknown;
+}
+
+interface PiSessionManager {
+  getBranch(): readonly PiSessionEntry[];
+}
+
+export interface PiWatchContext {
+  sessionManager: PiSessionManager;
+}
+
+export interface PiWatchMessage {
+  customType: string;
+  content: string;
+  display: boolean;
+  details?: Record<string, unknown>;
+}
+
+export interface PiWatchSendOptions {
+  triggerTurn?: boolean;
+  deliverAs?: "steer" | "followUp" | "nextTurn";
+}
+
+export interface PiWatchExtensionAPI {
+  on(
+    event:
+      | "session_start"
+      | "session_switch"
+      | "session_fork"
+      | "session_tree"
+      | "session_shutdown",
+    handler: (event: unknown, ctx: PiWatchContext) => Promise<void> | void,
+  ): unknown;
+  appendEntry(customType: string, data?: unknown): void;
+  sendMessage(message: PiWatchMessage, options?: PiWatchSendOptions): void;
+}
+
+export interface PiWatchDeps {
+  parentBlockId?: string | null;
+  isWorkerChild?: boolean;
+  settleTurn?: (workerId: string, seq: number) => Promise<TurnOutcomeReport | null>;
+}
+
+function deliveryKey(workerId: string, seq: number): string {
+  return `${workerId}:${seq}`;
+}
+
+function collectDeliveredKeys(entries: readonly PiSessionEntry[]): Set<string> {
+  const keys = new Set<string>();
+  for (const entry of entries) {
+    if (entry.type !== "custom" || entry.customType !== DELIVERED_ENTRY_TYPE) continue;
+    if (isRecord(entry.data) && typeof entry.data.key === "string" && entry.data.key.trim()) {
+      keys.add(entry.data.key);
+    }
+  }
+  return keys;
+}
+
+export function createPiWatchExtension(deps: PiWatchDeps = {}): (pi: PiWatchExtensionAPI) => void {
+  return function piWatch(pi: PiWatchExtensionAPI): void {
+    const isChild = deps.isWorkerChild ?? Boolean(process.env.REX_AGENT_RUN_ID?.trim());
+    if (isChild) return;
+
+    const parentBlockId =
+      deps.parentBlockId !== undefined
+        ? (deps.parentBlockId?.trim() ?? "")
+        : (process.env.REX_BLOCK?.trim() ?? "");
+    if (!parentBlockId) return;
+
+    const settleTurn = deps.settleTurn ?? settleBackgroundTurn;
+
+    let delivered = new Set<string>();
+    const inFlight = new Set<string>();
+    const workerWatchers = new Map<string, FSWatcher>();
+    let rootWatcher: FSWatcher | null = null;
+    let scanning = false;
+    let scanQueued = false;
+    let stopped = false;
+
+    const closeAllWatchers = () => {
+      rootWatcher?.close();
+      rootWatcher = null;
+      for (const watcher of workerWatchers.values()) {
+        watcher.close();
+      }
+      workerWatchers.clear();
+    };
+
+    const watchWorkerTurns = (workerId: string) => {
+      if (stopped || workerWatchers.has(workerId)) return;
+      try {
+        const watcher = watch(workerPaths(workerId).turnsDir, () => {
+          scheduleScan();
+        });
+        watcher.on("error", () => {
+          workerWatchers.delete(workerId);
+        });
+        workerWatchers.set(workerId, watcher);
+      } catch {
+        return;
+      }
+    };
+
+    const stopWatchingWorker = (workerId: string) => {
+      const watcher = workerWatchers.get(workerId);
+      if (!watcher) return;
+      watcher.close();
+      workerWatchers.delete(workerId);
+    };
+
+    const deliverReport = (key: string, report: TurnOutcomeReport) => {
+      delivered.add(key);
+      pi.appendEntry(DELIVERED_ENTRY_TYPE, {
+        key,
+        workerId: report.worker.id,
+        name: report.worker.name,
+        agent: report.worker.agent,
+        seq: report.result?.seq ?? report.worker.turnSeq,
+        status: report.worker.status,
+      });
+      pi.sendMessage(
+        {
+          customType: CUSTOM_MESSAGE_TYPE,
+          content: report.formatted,
+          display: true,
+          details: {
+            workerId: report.worker.id,
+            name: report.worker.name,
+            agent: report.worker.agent,
+            status: report.worker.status,
+          },
+        },
+        { triggerTurn: true, deliverAs: "followUp" },
+      );
+    };
+
+    const runScan = async () => {
+      if (stopped) return;
+      if (scanning) {
+        scanQueued = true;
+        return;
+      }
+      scanning = true;
+      try {
+        do {
+          scanQueued = false;
+          if (stopped) return;
+
+          const workers = await listWorkers();
+          const activeIds = new Set<string>();
+
+          for (const worker of workers) {
+            if (worker.parentBlockId !== parentBlockId) continue;
+            const pointer = await readTurnPointer(worker.id);
+            if (!pointer?.background) continue;
+
+            const key = deliveryKey(worker.id, pointer.seq);
+            if (delivered.has(key) || inFlight.has(key)) continue;
+
+            inFlight.add(key);
+            try {
+              const report = await settleTurn(worker.id, pointer.seq);
+              if (stopped) return;
+              if (report) {
+                deliverReport(key, report);
+                stopWatchingWorker(worker.id);
+              } else if (!isTerminalStatus(worker.status)) {
+                activeIds.add(worker.id);
+                watchWorkerTurns(worker.id);
+              }
+            } finally {
+              inFlight.delete(key);
+            }
+          }
+
+          for (const watchedId of Array.from(workerWatchers.keys())) {
+            if (!activeIds.has(watchedId)) {
+              stopWatchingWorker(watchedId);
+            }
+          }
+        } while (scanQueued);
+      } catch {
+        return;
+      } finally {
+        scanning = false;
+      }
+    };
+
+    const scheduleScan = () => {
+      if (stopped) return;
+      void runScan();
+    };
+
+    const startRootWatch = async () => {
+      if (stopped || rootWatcher) return;
+      const rootDir = join(stateDir(), "workers");
+      try {
+        await mkdir(rootDir, { recursive: true, mode: 0o700 });
+        if (stopped) return;
+        rootWatcher = watch(rootDir, () => {
+          scheduleScan();
+        });
+        rootWatcher.on("error", () => {
+          rootWatcher = null;
+        });
+      } catch {
+        return;
+      }
+    };
+
+    const syncFromContext = async (ctx: PiWatchContext) => {
+      stopped = false;
+      delivered = collectDeliveredKeys(ctx.sessionManager.getBranch());
+      await startRootWatch();
+      await runScan();
+    };
+
+    pi.on("session_start", async (_event, ctx) => {
+      await syncFromContext(ctx);
+    });
+    pi.on("session_switch", async (_event, ctx) => {
+      await syncFromContext(ctx);
+    });
+    pi.on("session_fork", async (_event, ctx) => {
+      await syncFromContext(ctx);
+    });
+    pi.on("session_tree", async (_event, ctx) => {
+      await syncFromContext(ctx);
+    });
+    pi.on("session_shutdown", () => {
+      stopped = true;
+      closeAllWatchers();
+    });
+  };
+}
+
+export default createPiWatchExtension();
