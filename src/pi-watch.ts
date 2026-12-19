@@ -2,13 +2,14 @@ import { existsSync, watch, type FSWatcher } from "node:fs";
 import { mkdir, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import { truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { RexEvents } from "./rex.ts";
 import { settleBackgroundTurn, type TurnOutcomeReport } from "./runtime.ts";
 import {
   hasActiveWait,
   isTakenOver,
   listWorkers,
+  ownsPiTurn,
   readConfig,
   readTurnPointer,
   stateDir,
@@ -35,7 +36,7 @@ interface PiSessionEntry {
 }
 
 export interface PiWatchContext {
-  sessionManager: { getBranch(): readonly PiSessionEntry[] };
+  sessionManager: { getBranch(): readonly PiSessionEntry[]; getSessionId(): string };
   isIdle?(): boolean;
   ui?: { setWidget(key: string, lines: string[] | undefined): void };
 }
@@ -71,7 +72,7 @@ function plain(text: string) {
 
 function renderResult(
   message: PiWatchMessage,
-  options: { expanded: boolean },
+  options: { expanded: boolean; keyHint?: (id: "app.tools.expand", description: string) => string },
   theme: { fg: (color: "error" | "muted" | "dim", text: string) => string },
 ) {
   const details = message.details;
@@ -85,6 +86,10 @@ function renderResult(
     render(width: number) {
       const title = truncateToWidth(`${failed ? "✗" : "✓"} ${plain(summary)}`, width);
       const lines = [theme.fg(failed ? "error" : "muted", title)];
+      if (!options.expanded && !details?.full && options.keyHint) {
+        const hint = ` (${options.keyHint("app.tools.expand", "to expand")})`;
+        if (visibleWidth(title + hint) <= width) lines[0] += hint;
+      }
       if (options.expanded || details?.full) {
         for (const line of wrapTextWithAnsi(
           stripVTControlCharacters(message.content),
@@ -150,6 +155,7 @@ export function createPiWatchExtension(deps: PiWatchDeps = {}): (pi: PiWatchExte
     let config = DEFAULT_CONFIG;
     let context: PiWatchContext | undefined;
     const delivered = new Set<string>();
+    const foreign = new Set<string>();
     const pending = new Map<string, PendingReport>();
     const known = new Set<string>();
     const watches = new Map<string, FSWatcher>();
@@ -222,6 +228,7 @@ export function createPiWatchExtension(deps: PiWatchDeps = {}): (pi: PiWatchExte
       if (!context) return;
       const root = join(stateDir(), "workers");
       const dirs = new Set([root]);
+      const sessionId = context.sessionManager.getSessionId();
       const active: WorkerRecord[] = [];
       const liveBlocks = new Map<string, string>();
       const names = await readdir(root).catch(() => []);
@@ -244,9 +251,14 @@ export function createPiWatchExtension(deps: PiWatchDeps = {}): (pi: PiWatchExte
           dirs.add(paths.turnsDir);
         }
         const key = `${w.id}:${w.turnSeq}`;
-        if (delivered.has(key) || pending.has(key) || collected(w.id, w.turnSeq)) continue;
+        if (foreign.has(key) || pending.has(key) || collected(w.id, w.turnSeq)) continue;
         const pointer = await readTurnPointer(w.id).catch(() => null);
         if (pointer?.seq !== w.turnSeq) continue;
+        if (pointer.background && !(await ownsPiTurn(w.id, w.turnSeq, sessionId))) {
+          foreign.add(key);
+          continue;
+        }
+        if (delivered.has(key)) continue;
         const block = w.rex?.blockId;
         const refresh = Boolean(block && (changed.delete(block) || !blocks.has(block)));
         if (pointer.background && (await hasActiveWait(w.id, w.turnSeq))) {
@@ -354,6 +366,7 @@ export function createPiWatchExtension(deps: PiWatchDeps = {}): (pi: PiWatchExte
       changed.clear();
       pending.clear();
       delivered.clear();
+      foreign.clear();
       widget([]);
       context = undefined;
     }

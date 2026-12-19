@@ -110,7 +110,7 @@ Verify these prerequisites before setup:
    rex config reload
    ```
 
-5. Optional: add `rex-agents` (or your local clone path) to `packages` in `~/.pi/agent/settings.json`. The bundled Pi watcher registers no tools. It shows active and waiting workers above the input, batches background results, and skips turns collected by CLI or MCP wait. Press `Ctrl+O` to expand the full report. Startup, resume and reload append pending results without waking the model.
+5. Optional: add `rex-agents` (or your local clone path) to `packages` in `~/.pi/agent/settings.json`. The bundled Pi watcher registers no tools. It shows active and waiting workers above the input, batches background results, and skips turns collected by CLI or MCP wait. Press `Ctrl+O` to expand the full report. Startup, resume and reload append pending results without waking the model. Each background turn belongs to the first Pi conversation that sees it in that pane, so `/new` does not replay it.
 
 6. Register the optional stdio MCP server fallback.
 

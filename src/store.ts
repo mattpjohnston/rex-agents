@@ -68,6 +68,7 @@ export function workerPaths(workerId: string) {
     turnPrompt: (seq: number) => join(dir, "turns", `${seq}-prompt.md`),
     waitClaim: (seq: number, token: string) =>
       join(dir, "turns", `${seq}-wait-${process.pid}-${token}`),
+    piOwner: (seq: number) => join(dir, "turns", `${seq}-pi-session.json`),
     collected: (seq: number) => join(dir, "turns", `${seq}-collected`),
     turnResult: (seq: number) => join(dir, "turns", `${seq}-result.json`),
   };
@@ -151,10 +152,22 @@ export async function readTurnPointer(workerId: string): Promise<TurnPointer | n
 }
 
 export async function writeTurnResultOnce(result: TurnResult): Promise<boolean> {
-  const target = workerPaths(result.workerId).turnResult(result.seq);
+  return writeJsonOnce(workerPaths(result.workerId).turnResult(result.seq), result);
+}
+
+// A Rex block survives Pi's /new. Bind each background turn to the first
+// conversation that sees it, even if that conversation leaves before completion.
+export async function ownsPiTurn(workerId: string, seq: number, sessionId: string) {
+  const path = workerPaths(workerId).piOwner(seq);
+  const owner = await readJsonOrNull(path);
+  if (owner !== null) return owner === sessionId;
+  return (await writeJsonOnce(path, sessionId)) || (await readJsonOrNull(path)) === sessionId;
+}
+
+async function writeJsonOnce(target: string, value: unknown) {
   await ensurePrivateDir(dirname(target));
   const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 });
+  await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
   try {
     await link(tmp, target);
     return true;

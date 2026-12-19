@@ -227,8 +227,15 @@ export function formatWorkerInspection(data: WorkerInspection): string {
 function formatWorkerReport(worker: WorkerRecord, result?: TurnResult | null): string {
   const lines: string[] = [];
   lines.push(
-    `[${worker.name}] (${worker.agent}, ${worker.lifecycle}, ${worker.status}) id=${worker.id.slice(0, 12)}`,
+    `[${worker.name}] (${worker.agent}, ${worker.lifecycle}, ${worker.status}) id=${worker.id.slice(0, 12)}` +
+      (result ? ` · turn ${result.seq}` : ""),
   );
+  if (result) {
+    if (result.outcome !== worker.status) lines.push(`outcome: ${result.outcome}`);
+    if (result.reason && result.reason !== worker.diagnostic)
+      lines.push(`reason: ${result.reason}`);
+    if (result.assistantText.trim()) lines.push(result.assistantText.trim(), "");
+  }
   if (worker.host) {
     lines.push(`host: ${worker.host}`);
   }
@@ -236,7 +243,7 @@ function formatWorkerReport(worker: WorkerRecord, result?: TurnResult | null): s
     lines.push(`cwd: ${worker.cwd}`);
   }
   if (worker.rex) {
-    lines.push(`layout: ${worker.layout} (block=${worker.rex.blockId})`);
+    lines.push(`layout: ${worker.layout} (${worker.rex.blockId})`);
   } else {
     lines.push(`layout: ${worker.layout} (pane closed)`);
   }
@@ -255,15 +262,6 @@ function formatWorkerReport(worker: WorkerRecord, result?: TurnResult | null): s
   }
   if (worker.diagnostic) {
     lines.push(`diagnostic: ${worker.diagnostic}`);
-  }
-  if (result) {
-    const reasonSuffix = result.reason ? ` (${result.reason})` : "";
-    lines.push(`turn ${result.seq}: ${result.outcome}${reasonSuffix}`);
-    const body = result.assistantText.trim();
-    if (body) {
-      lines.push("");
-      lines.push(body);
-    }
   }
   return lines.join("\n");
 }

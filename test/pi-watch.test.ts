@@ -30,7 +30,7 @@ interface Harness {
   widgets: Array<string[] | undefined>;
 }
 
-function createHarness(): Harness {
+function createHarness(sessionId = "original"): Harness {
   const handlers = new Map<string, Array<(event: unknown, ctx: PiWatchContext) => unknown>>();
   const entries: Array<{ type: string; customType: string; data?: unknown }> = [];
   const messages: Array<{ message: PiWatchMessage; options: PiWatchSendOptions | undefined }> = [];
@@ -46,6 +46,7 @@ function createHarness(): Harness {
     },
     sessionManager: {
       getBranch: () => entries,
+      getSessionId: () => sessionId,
     },
   };
 
@@ -178,6 +179,31 @@ describe("pi-watch extension", () => {
   const a = "aaaaaaaaaaaaaaaa";
   const b = "bbbbbbbbbbbbbbbb";
 
+  it("does not replay a previous Pi session's reports in a new conversation on the same block", async () => {
+    await publish(a);
+    for (const id of ["first", "new"]) {
+      const h = createHarness(id);
+      createPiWatchExtension({ parentBlockId: "block-parent" })(h.api);
+      await h.emit("session_start");
+      try {
+        expect(h.messages).toHaveLength(id === "first" ? 1 : 0);
+        if (id === "new") {
+          await publish(a, "completed", 2);
+          expect(await h.emit("turn_end")).toMatchObject({ continue: true });
+        }
+      } finally {
+        await h.emit("session_shutdown");
+      }
+    }
+  });
+
+  it("reports a successful outcome once and puts the answer before paths", async () => {
+    await publish(a);
+    const [report] = await waitForWorkers([a]);
+    expect(report?.formatted.match(/completed/g)).toHaveLength(1);
+    expect(report?.formatted.split("\n")[1]).toBe("answer-" + a);
+  });
+
   it("honors explicit wait receipts per turn even if a result was already discovered", async () => {
     const h = createHarness();
     h.ctx.isIdle = () => false;
@@ -267,6 +293,14 @@ describe("pi-watch extension", () => {
       if (!render || !delivered) throw Error("Missing result renderer");
       const lines = (expanded: boolean) =>
         render(delivered.message, { expanded }, { fg: (_c, s) => s }).render(70);
+      const hinted = (width: number) =>
+        render(
+          delivered.message,
+          { expanded: false, keyHint: () => "ctrl+o to expand" },
+          { fg: (_c, s) => s },
+        ).render(width);
+      expect(hinted(120)[0]).toContain("ctrl+o to expand");
+      expect(hinted(32)[0]).not.toContain("ctrl+o");
       expect(lines(false)).toHaveLength(1);
       expect(lines(false)[0]).toContain("2");
       expect(lines(true).join(" ")).toContain("answer-" + a);
