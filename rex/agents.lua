@@ -52,6 +52,7 @@ end
 local function list_workers(opts)
   local args = { "list", "--json" }
   if opts and opts.all then args[#args + 1] = "--all" end
+  if opts and opts.stored then args[#args + 1] = "--stored" end
   if opts and opts.session_id and opts.session_id ~= "" then
     args[#args + 1] = "--session"
     args[#args + 1] = opts.session_id
@@ -129,19 +130,61 @@ local function locate_block_in_view(view, block_id)
   return nil, nil
 end
 
+local function drawer_state(session_id, layer, state)
+  local ok, err = rex.call("session.set_layer_state", {
+    session_id = session_id,
+    layer_id = layer.layer_id,
+    state = state,
+    focus = state == "normal" or nil,
+  })
+  if not ok then error("Agent drawer: " .. tostring(err), 0) end
+end
+
+-- Use live block IDs, not labels or saved layouts: panes can move outside the extension.
+local function window_drawers(session_id, win)
+  local workers, err = list_workers({ session_id = session_id, all = true, stored = true })
+  if not workers then error("List drawers: " .. tostring(err), 0) end
+  local by_block = {}
+  for _, w in ipairs(workers) do
+    if type(w.rex) == "table" and w.rex.sessionId == session_id and w.rex.blockId
+      and w.status ~= "taken_over" and not (w.host and w.host ~= "") then
+      by_block[w.rex.blockId] = w
+    end
+  end
+  local drawers = {}
+  for _, layer in ipairs(win.layers or {}) do
+    if layer.kind == "floating" and layer.blocks and #layer.blocks == 1 then
+      local worker = by_block[layer.blocks[1].block_id]
+      if worker then drawers[#drawers + 1] = { worker = worker, layer = layer } end
+    end
+  end
+  return drawers, by_block
+end
+
+local function show_drawer(session_id, drawers, target)
+  drawer_state(session_id, target, "normal")
+  for _, d in ipairs(drawers) do
+    if d.layer.layer_id ~= target.layer_id and d.layer.state ~= "minimized" then
+      drawer_state(session_id, d.layer, "minimized")
+    end
+  end
+  return { status = "restored", layerId = target.layer_id }
+end
+
 local function focus_block_smart(session_id, block_id, fallback_window_id)
   if not session_id then return false end
   local view = rex.call("session.view", { session_id = session_id })
   local win, layer = locate_block_in_view(view, block_id)
   local window_id = (win and win.window_id) or fallback_window_id
 
-  if layer and layer.kind == "floating" and layer.state == "minimized" then
-    rex.call("session.set_layer_state", {
-      session_id = session_id,
-      layer_id = layer.layer_id,
-      state = "normal",
-      focus = true,
-    })
+  if layer and layer.kind == "floating" then
+    local drawers, by_block = window_drawers(session_id, win)
+    if by_block[block_id] and #layer.blocks == 1 then
+      show_drawer(session_id, drawers, layer)
+    elseif layer.state == "minimized" then
+      -- An explicit jump (e.g. next waiting terminal) can also target a non-agent pane.
+      drawer_state(session_id, layer, "normal")
+    end
   end
   if block_id then
     rex.session.focus_block{ session_id = session_id, block_id = block_id }
@@ -162,71 +205,55 @@ local function find_worker_by_block(block_id, session_id)
   return nil, nil
 end
 
-local function toggle_drawer(ctx)
-  local session_id, view, win, focused_block_id = active_context(ctx)
+local function navigate_drawer(ctx, step)
+  local session_id, _, win, focused_block_id = active_context(ctx)
   if not session_id or not win then return { status = "no_session" } end
-
-  local focused_visible, visible_layer, minimized_layer = nil, nil, nil
-  for _, layer in ipairs(win.layers or {}) do
-    if layer.kind == "floating" and layer.blocks and #layer.blocks > 0 then
-      if layer.state == "minimized" then
-        minimized_layer = layer
-      else
-        visible_layer = layer
-        for _, b in ipairs(layer.blocks) do
-          if b.block_id == focused_block_id then
-            focused_visible = layer
-            break
+  local drawers, by_block = window_drawers(session_id, win)
+  if #drawers == 0 then
+    if not step then
+      for _, layer in ipairs(win.layers or {}) do
+        if layer.kind ~= "floating" then
+          for _, block in ipairs(layer.blocks or {}) do
+            local w = by_block[block.block_id]
+            if w and not is_terminal_status(w.status) then
+              local _, err = run_cli({ "layout", w.id, "drawer", "--focus" })
+              if err then error(err, 0) end
+              return { status = "floated", workerId = w.id }
+            end
           end
         end
       end
     end
+    return { status = "no_drawer" }
   end
 
-  local layer_to_minimize = focused_visible or visible_layer
-  if layer_to_minimize then
-    local ok, err = rex.call("session.set_layer_state", {
-      session_id = session_id,
-      layer_id = layer_to_minimize.layer_id,
-      state = "minimized",
-    })
-    if not ok then error("Toggle drawer: " .. tostring(err), 0) end
-    return { status = "minimized", layerId = layer_to_minimize.layer_id }
-  end
-
-  if minimized_layer then
-    local ok, err = rex.call("session.set_layer_state", {
-      session_id = session_id,
-      layer_id = minimized_layer.layer_id,
-      state = "normal",
-      focus = true,
-    })
-    if not ok then error("Toggle drawer: " .. tostring(err), 0) end
-    return { status = "restored", layerId = minimized_layer.layer_id }
-  end
-
-  local workers = list_workers({ session_id = session_id }) or {}
-  local candidate = nil
-  for _, w in ipairs(workers) do
-    if not is_terminal_status(w.status) and not (w.host and w.host ~= "") and type(w.rex) == "table" and w.rex.blockId then
-      if w.parentWindowId == win.window_id or w.rex.windowId == win.window_id then
-        candidate = w
-        break
-      end
-      if not candidate then candidate = w end
+  -- Rex raises a focused layer to the end; keep that MRU order for toggle only.
+  local current
+  for _, d in ipairs(drawers) do
+    if d.layer.state ~= "minimized" then
+      current = d
+      if d.worker.rex.blockId == focused_block_id then break end
     end
   end
-  if not candidate then return { status = "no_drawer" } end
-
-  local target_win, target_layer = locate_block_in_view(view, candidate.rex.blockId)
-  if target_win and target_win.window_id == win.window_id and target_layer and target_layer.kind ~= "floating" then
-    local _, cli_err = run_cli({ "layout", candidate.id, "drawer", "--focus" })
-    if cli_err then error(cli_err, 0) end
-    return { status = "floated", workerId = candidate.id }
+  if not step then
+    if current then
+      drawer_state(session_id, current.layer, "minimized")
+      return { status = "minimized", layerId = current.layer.layer_id }
+    end
+    return show_drawer(session_id, drawers, drawers[#drawers].layer)
   end
 
-  focus_block_smart(candidate.rex.sessionId or session_id, candidate.rex.blockId, candidate.rex.windowId)
-  return { status = "focused", workerId = candidate.id, blockId = candidate.rex.blockId }
+  current = current or drawers[#drawers]
+  table.sort(drawers, function(a, b)
+    if a.worker.createdAt == b.worker.createdAt then return a.worker.id < b.worker.id end
+    return a.worker.createdAt < b.worker.createdAt
+  end)
+  for i, d in ipairs(drawers) do
+    if d == current then
+      local target = drawers[(i - 1 + step) % #drawers + 1]
+      return show_drawer(session_id, drawers, target.layer)
+    end
+  end
 end
 
 local function worker_subtitle(w)
@@ -368,9 +395,6 @@ local function collect_blocks(session_id)
               session_id = session_id,
               window_id = win.window_id,
               block_id = block.block_id,
-              layer_id = layer.layer_id,
-              layer_kind = layer.kind,
-              layer_state = layer.state,
             }
           end
         end
@@ -521,16 +545,7 @@ local function next_waiting(ctx)
       end
     end
     if win then
-      if target.layer_id and target.layer_kind == "floating" and target.layer_state == "minimized" then
-        rex.call("session.set_layer_state", {
-          session_id = target.session_id,
-          layer_id = target.layer_id,
-          state = "normal",
-          focus = true,
-        })
-      end
-      rex.session.focus_block{ session_id = target.session_id, block_id = target.block_id }
-      rex.client.queue("session.select", { session_id = target.session_id, window_id = win })
+      focus_block_smart(target.session_id, target.block_id, win)
       return {
         status = "selected",
         sessionId = target.session_id,
@@ -621,7 +636,23 @@ rex.action{
   description = "Minimize or restore the floating agent drawer in the current window",
   category = "Agents",
   keywords = "rex agents drawer toggle float",
-  run = toggle_drawer,
+  run = function(ctx) return navigate_drawer(ctx) end,
+}
+
+rex.action{
+  name = "rex_agents_next_drawer",
+  title = "Next Agent Drawer",
+  description = "Show the next agent drawer in creation order",
+  category = "Agents",
+  run = function(ctx) return navigate_drawer(ctx, 1) end,
+}
+
+rex.action{
+  name = "rex_agents_previous_drawer",
+  title = "Previous Agent Drawer",
+  description = "Show the previous agent drawer in creation order",
+  category = "Agents",
+  run = function(ctx) return navigate_drawer(ctx, -1) end,
 }
 
 rex.action{

@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { delimiter } from "node:path";
 import { createInterface } from "node:readline";
 import { Type } from "typebox";
+import { listWorkers } from "./store.ts";
 import { isRecord, parseSchema, type RexLocation } from "./types.ts";
 
 interface ProcessStatus {
@@ -374,10 +375,9 @@ export async function openFloatingDrawer(options: {
   if (typeof blockId !== "string" || !layerId) {
     throw new Error("Rex session.new_layer returned invalid block/layer IDs");
   }
+  // The process is already live. Keep its location even if Rex rejects a UI change.
   if (options.minimized) {
-    await setLayerState(options.sessionId, layerId, "minimized", false, options.host).catch(
-      () => undefined,
-    );
+    await minimizeDrawer(options.sessionId, layerId, options.host);
   }
   return {
     sessionId: options.sessionId,
@@ -386,6 +386,45 @@ export async function openFloatingDrawer(options: {
     layerId,
     ...(options.host ? { host: options.host } : {}),
   };
+}
+
+async function minimizeDrawer(sessionId: string, layerId: string, host?: string | null) {
+  try {
+    await setLayerState(sessionId, layerId, "minimized", false, host);
+  } catch (error) {
+    process.stderr.write(`Could not minimize Rex drawer ${layerId}: ${String(error)}\n`);
+  }
+}
+
+export async function minimizeSiblingDrawers(
+  sessionId: string,
+  target: string,
+  host?: string | null,
+  preferFrontmost = false,
+) {
+  try {
+    const view = await sessionView(sessionId, host);
+    const win = view.windows.find((w) => w.layers.some((l) => l.layerId === target));
+    if (!win) return;
+    const visible = win.layers.filter(
+      (l) => l.kind === "floating" && l.state !== "minimized" && l.blocks.length === 1,
+    );
+    if (visible.length < 2 || !visible.some((l) => l.layerId === target)) return;
+    const owned = new Set<string>();
+    for (const worker of await listWorkers()) {
+      if (worker.status === "taken_over" || worker.rex?.sessionId !== sessionId) continue;
+      if ((worker.host || worker.rex.host || null) === (host || null))
+        owned.add(worker.rex.blockId);
+    }
+    const drawers = visible.filter((l) => l.blocks[0] && owned.has(l.blocks[0].blockId));
+    // Concurrent visible launches must agree on the winner even if records were saved out of order.
+    const keep = preferFrontmost ? drawers.at(-1)?.layerId : target;
+    for (const layer of drawers) {
+      if (layer.layerId !== keep) await minimizeDrawer(sessionId, layer.layerId, host);
+    }
+  } catch (error) {
+    process.stderr.write(`Could not identify Rex sibling drawers: ${String(error)}\n`);
+  }
 }
 
 export async function setLayerState(
@@ -405,6 +444,7 @@ export async function setLayerState(
     },
     host,
   );
+  if (state === "normal") await minimizeSiblingDrawers(sessionId, layerId, host);
 }
 
 export async function openSplitPane(options: {
@@ -609,7 +649,7 @@ export async function focusBlock(location: RexLocation): Promise<void> {
     const view = await sessionView(current.sessionId, location.host).catch(() => null);
     const win = view?.windows.find((w) => w.windowId === current.windowId);
     const layer = win?.layers.find((l) => l.layerId === current.layerId);
-    if (layer?.kind === "floating" && layer.state === "minimized") {
+    if (layer?.kind === "floating") {
       await setLayerState(current.sessionId, current.layerId, "normal", true, location.host);
     }
   }

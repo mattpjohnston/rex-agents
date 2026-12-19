@@ -15,6 +15,7 @@ import {
   closeBlock,
   ensureRemoteSession,
   focusBlock,
+  minimizeSiblingDrawers,
   observeProcess,
   programStatus,
   requireLocalRex,
@@ -875,6 +876,13 @@ function buildReport(worker: WorkerRecord, result: TurnResult | null): TurnOutco
   };
 }
 
+async function saveLaunchedWorker(worker: WorkerRecord) {
+  await writeWorker(worker);
+  if (worker.layout === "drawer" && !worker.startMinimized && worker.rex?.layerId) {
+    await minimizeSiblingDrawers(worker.rex.sessionId, worker.rex.layerId, worker.host, true);
+  }
+}
+
 export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeReport> {
   const task = input.task.trim();
   if (!task) throw new Error("Delegated task must not be empty");
@@ -1071,7 +1079,7 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
       status: "working",
       updatedAt: Date.now(),
     };
-    await writeWorker(launched);
+    await saveLaunchedWorker(launched);
   } catch (error) {
     let cleanedWorktree = worktreeInfo;
     if (cleanedWorktree) {
@@ -1224,7 +1232,7 @@ export async function sendToWorker(
         layout: actualLayout,
         updatedAt: Date.now(),
       };
-      await writeWorker(updated);
+      await saveLaunchedWorker(updated);
     }
   } catch (error) {
     await rollback();
@@ -1278,9 +1286,10 @@ export async function settleBackgroundTurn(
 export async function listSessionWorkers(options?: {
   sessionId?: string | null;
   includeTerminal?: boolean;
+  stored?: boolean;
 }): Promise<WorkerRecord[]> {
   const all = await listWorkers();
-  const reconciled = await Promise.all(all.map((w) => reconcileWorker(w)));
+  const reconciled = options?.stored ? all : await Promise.all(all.map((w) => reconcileWorker(w)));
   return reconciled.filter((rec) => {
     if (
       options?.sessionId &&

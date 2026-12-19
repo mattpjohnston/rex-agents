@@ -657,6 +657,11 @@ describe("CLI command dispatch and --json vs formatted output", () => {
     const listJson = createMemoryIO();
     await main(["list", "--json"], { deps, io: listJson.io });
     expect(JSON.parse(listJson.stdout())).toHaveLength(1);
+    await main(["list", "--stored", "--all", "--session", "session:1"], { deps, io: listFmt.io });
+    expect(calls.at(-1)).toEqual({
+      fn: "listSessionWorkers",
+      args: { stored: true, includeTerminal: true, sessionId: "session:1" },
+    });
 
     const waitFmt = createMemoryIO();
     await main(["wait", "backend", "frontend", "--timeout", "60"], { deps, io: waitFmt.io });

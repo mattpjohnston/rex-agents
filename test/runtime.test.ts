@@ -826,8 +826,15 @@ describe("layout and runtime", () => {
       cwd: repoDir,
       argv: ["sleep", "5"],
     });
-    expect(d2.actualLayout).toBe("tab");
-    expect(d2.location.windowId).not.toBe("win-parent");
+    expect(d2.actualLayout).toBe("drawer");
+    expect(d2.location.windowId).toBe("win-parent");
+    expect(d2.location.layerId).not.toBe(d1.location.layerId);
+    const parent = (await readRexState()).windows.find((w) => w.window_id === "win-parent");
+    expect(parent?.focused_block_id).toBe("blk-parent");
+    expect(parent?.layers.filter((l) => l.kind === "floating").map((l) => l.state)).toEqual([
+      "minimized",
+      "minimized",
+    ]);
 
     const sp1 = await openWorkerPane({
       sessionId: "sess-main",
@@ -962,6 +969,44 @@ describe("layout and runtime", () => {
     expect(report.worker.status).toBe("completed");
     expect(report.result).toBeNull();
     expect(report.worker.diagnostic).toContain("final screen summary");
+  });
+
+  it("only minimizes sibling worker drawers when opening or restoring a visible drawer", async () => {
+    const unrelated = await openWorkerPane({
+      sessionId: "sess-main",
+      parentWindowId: "win-parent",
+      parentBlockId: "blk-parent",
+      layout: "drawer",
+      startMinimized: false,
+      keepOpen: false,
+      label: "logs",
+      cwd: repoDir,
+      argv: ["sleep", "5"],
+    });
+    const launch = async (name: string) =>
+      (
+        await delegateWorker({
+          agent: "claude",
+          name,
+          lifecycle: "persistent",
+          task: "hello",
+          cwd: repoDir,
+          visible: true,
+        })
+      ).worker;
+    const first = await launch("first");
+    const second = await launch("second");
+    const states = async () => {
+      const win = (await readRexState()).windows.find((w) => w.window_id === "win-parent");
+      return [unrelated.location, first.rex, second.rex].map(
+        (loc) => win?.layers.find((l) => l.layer_id === loc?.layerId)?.state,
+      );
+    };
+    expect(await states()).toEqual(["normal", "minimized", "normal"]);
+    await changeWorkerLayout(first.id, "drawer", { focus: true });
+    expect(await states()).toEqual(["normal", "normal", "minimized"]);
+    await closeWorker(first.id);
+    await closeWorker(second.id);
   });
 
   it("supports persistent workers across turns, live layout switching, and clean close", async () => {

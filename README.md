@@ -8,6 +8,7 @@ A parent agent delegates work through a local Rex server in five steps:
 
 1. The parent runs a `rex-agents` CLI command, or calls an optional MCP tool in a sandboxed client.
 2. `rex-agents` launches `claude`, `codex`, `pi`, `agy`, `opencode`, or `copilot` as an interactive CLI inside Rex. By default, the worker opens in a minimized floating drawer attached to the parent window so the parent terminal does not reflow.
+   Each local worker gets its own drawer, even when other drawers are open. With the bindings below, press `Ctrl+Shift+G`, then `]` or `[` to cycle. Opening a drawer through the extension minimizes other agent drawers in that window, leaving unrelated floats alone. Use `--layout tab` for a separate tab. Remote workers and launches without a parent window use tabs.
 3. While the worker runs, you can open the drawer with one key and type into the session. You can also switch the pane between a drawer, a split, and a tab, or take over ownership.
 4. When the turn finishes, the child `Stop` hook or the Pi reporter extension writes an atomic turn result file to disk.
 5. The parent receives the structured answer and a `git diff --stat` summary. Unfocused ephemeral drawers close automatically. If your cursor is inside an ephemeral worker pane when it finishes, the pane relabels to `✓ <name> [<agent>]` and stays open.
@@ -79,6 +80,8 @@ Verify these prerequisites before setup:
 
    rex.bind("ctrl+shift+g", "client.mode.enter", { name = "agents", once = true })
    rex.bind("agents/d", "rex_agents_toggle_drawer")
+   rex.bind("agents/]", "rex_agents_next_drawer")
+   rex.bind("agents/[", "rex_agents_previous_drawer")
    rex.bind("agents/a", "rex_agents_picker")
    rex.bind("agents/s", "rex_agents_spawn")
    rex.bind("agents/l", "rex_agents_cycle_layout")
@@ -186,17 +189,19 @@ rex-agents run codex --host ws --name remote-build --bg "Run the full test suite
 
 ### Rex keybindings
 
-`rex/agents.lua` registers seven Rex actions. Trigger them with direct chords or press `ctrl+shift+g` then a single key in the `agents` one-shot mode.
+`rex/agents.lua` registers these Rex actions. Trigger them with direct chords or press `ctrl+shift+g` then a single key in the `agents` one-shot mode.
 
-| Action                     | Direct chord   | One-shot key | Behavior                                                                                                    |
-| -------------------------- | -------------- | ------------ | ----------------------------------------------------------------------------------------------------------- |
-| `rex_agents_toggle_drawer` | `ctrl+shift+d` | `agents/d`   | Minimize or restore the floating drawer in the current window, or float a local tiled worker into a drawer. |
-| `rex_agents_picker`        | `ctrl+shift+a` | `agents/a`   | Open the Rex picker to focus, move, take over, cancel, or close any worker.                                 |
-| `rex_agents_spawn`         | None           | `agents/s`   | Pick an agent, lifecycle mode, and prompt to start a worker in a minimized drawer.                          |
-| `rex_agents_cycle_layout`  | `ctrl+shift+l` | `agents/l`   | Cycle the focused worker between `drawer`, `split`, and `tab` layouts.                                      |
-| `rex_agents_takeover`      | `ctrl+shift+t` | `agents/t`   | Claim the focused worker pane for manual interaction so hooks and auto-close stop acting on it.             |
-| `rex_agents_jump_parent`   | `ctrl+shift+b` | `agents/b`   | Focus the parent agent pane from a worker pane.                                                             |
-| `rex_agents_next_waiting`  | `ctrl+shift+n` | `agents/n`   | Focus the oldest blocked terminal across all Rex sessions and expand minimized drawers.                     |
+| Action                       | Direct chord   | One-shot key | Behavior                                                                                                            |
+| ---------------------------- | -------------- | ------------ | ------------------------------------------------------------------------------------------------------------------- |
+| `rex_agents_toggle_drawer`   | `ctrl+shift+d` | `agents/d`   | Hide the visible agent drawer or restore the most recently raised one. With no drawers, float a local tiled worker. |
+| `rex_agents_next_drawer`     |                | `agents/]`   | Show the next drawer in creation order, wrapping within this window.                                                |
+| `rex_agents_previous_drawer` |                | `agents/[`   | Show the previous drawer in creation order.                                                                         |
+| `rex_agents_picker`          | `ctrl+shift+a` | `agents/a`   | Open the Rex picker to focus, move, take over, cancel, or close any worker.                                         |
+| `rex_agents_spawn`           | None           | `agents/s`   | Pick an agent, lifecycle mode, and prompt to start a worker in a minimized drawer.                                  |
+| `rex_agents_cycle_layout`    | `ctrl+shift+l` | `agents/l`   | Cycle the focused worker between `drawer`, `split`, and `tab` layouts.                                              |
+| `rex_agents_takeover`        | `ctrl+shift+t` | `agents/t`   | Claim the focused worker pane for manual interaction so hooks and auto-close stop acting on it.                     |
+| `rex_agents_jump_parent`     | `ctrl+shift+b` | `agents/b`   | Focus the parent agent pane from a worker pane.                                                                     |
+| `rex_agents_next_waiting`    | `ctrl+shift+n` | `agents/n`   | Focus the oldest blocked terminal across all Rex sessions and expand minimized drawers.                             |
 
 ### Optional MCP tools
 

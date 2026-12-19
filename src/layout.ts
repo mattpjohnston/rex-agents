@@ -49,11 +49,6 @@ function findWindowByBlock(view: SessionView | null, blockId: string): SessionVi
   );
 }
 
-function hasActiveFloatingDrawer(win: SessionViewWindow | null): boolean {
-  if (!win) return false;
-  return win.layers.some((l) => l.kind === "floating" && l.blocks.length > 0);
-}
-
 function tiledBlocksInWindow(win: SessionViewWindow | null): string[] {
   if (!win) return [];
   const ids: string[] = [];
@@ -102,11 +97,6 @@ export async function openWorkerPane(options: {
   if (options.layout === "drawer") {
     if (!options.parentWindowId) {
       return openTab(null);
-    }
-    const view = await sessionView(options.sessionId).catch(() => null);
-    const parentWin = findWindowById(view, options.parentWindowId);
-    if (hasActiveFloatingDrawer(parentWin)) {
-      return openTab(options.parentWindowId);
     }
     const location = await openFloatingDrawer({
       sessionId: options.sessionId,
@@ -235,38 +225,16 @@ export async function switchWorkerLayout(
 
   if (targetLayout === "drawer") {
     const targetWindowId = parentWindowId ?? current.windowId;
-    const targetWin = findWindowById(view, targetWindowId);
-    const minimizeOtherDrawers = async (keepLayerId: string | null) => {
-      if (!targetWin) return;
-      await Promise.all(
-        targetWin.layers
-          .filter(
-            (layer) =>
-              layer.kind === "floating" &&
-              layer.state !== "minimized" &&
-              layer.layerId !== keepLayerId,
-          )
-          .map((layer) =>
-            setLayerState(sessionId, layer.layerId, "minimized", false, host).catch(
-              () => undefined,
-            ),
-          ),
-      );
-    };
-
     if (
       currentLayer?.kind === "floating" &&
       (!targetWindowId || current.windowId === targetWindowId)
     ) {
-      await minimizeOtherDrawers(currentLayer.layerId);
       await setLayerState(sessionId, currentLayer.layerId, "normal", focus, host);
       return {
         location: { ...current, layerId: currentLayer.layerId },
         layout: "drawer",
       };
     }
-
-    await minimizeOtherDrawers(null);
 
     if (targetWindowId && current.windowId !== targetWindowId && anchorBlockId) {
       await moveBlock({

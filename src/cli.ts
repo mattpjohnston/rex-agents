@@ -128,6 +128,7 @@ export const COMMAND_USAGE: Record<CommandName, string> = {
     "",
     "Options:",
     "  --all                          Include finished workers",
+    "  --stored                       Read saved records without refreshing live status",
     "  --session <id>                 Filter by Rex session ID",
     "  --json                         Output JSON",
     "  -h, --help                     Show this help",
@@ -445,7 +446,7 @@ function usage(): string {
     "    --layout <drawer|split|tab> --visible --worktree --bg --keep-open --model <m>",
     "    --effort <level> --continue <worker> --cwd <dir> --timeout <sec> --host <label> --json",
     "  send <worker> [message...]           Send follow-up prompt (--file <path> --stdin --bg --timeout <sec> --json)",
-    "  list                                 List workers (--all --session <id> --json)",
+    "  list                                 List workers (--all --stored --session <id> --json)",
     "  wait <worker...>                     Wait for workers (--timeout <sec> --json)",
     "  inspect <worker>                     Inspect worker state & screen (--lines <n> --json)",
     "  cancel <worker>                      Cancel a running worker (--json)",
@@ -645,10 +646,11 @@ export async function main(
     }
 
     case "list": {
-      const { flags } = parseArgs(rest, new Set(["session"]), new Set(["all", "json"]));
+      const { flags } = parseArgs(rest, new Set(["session"]), new Set(["all", "json", "stored"]));
       const sessionId = stringFlag(flags, "session");
       const workers = await deps.listSessionWorkers({
         includeTerminal: boolFlag(flags, "all"),
+        ...(boolFlag(flags, "stored") ? { stored: true } : {}),
         ...(sessionId !== undefined ? { sessionId } : {}),
       });
       if (boolFlag(flags, "json")) {
