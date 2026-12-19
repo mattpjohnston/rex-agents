@@ -46,6 +46,7 @@
     "typebox": "^1.4.5"
   },
   "devDependencies": {
+    "@earendil-works/pi-tui": "1.10.0",
     "@types/node": "^26.6.6",
     "oxfmt": "^0.77.0",
     "oxlint": "^1.92.0",

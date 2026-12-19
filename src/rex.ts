@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { delimiter } from "node:path";
 import { createInterface } from "node:readline";
 import { Type } from "typebox";
-import { listWorkers } from "./store.ts";
+import { isTakenOver, listWorkers } from "./store.ts";
 import { isRecord, parseSchema, type RexLocation } from "./types.ts";
 
 interface ProcessStatus {
@@ -413,7 +413,11 @@ export async function minimizeSiblingDrawers(
     const owned = new Set<string>();
     for (const worker of await listWorkers()) {
       if (worker.status === "taken_over" || worker.rex?.sessionId !== sessionId) continue;
-      if ((worker.host || worker.rex.host || null) === (host || null))
+      if (
+        (worker.host || worker.rex.host || null) === (host || null) &&
+        visible.some((layer) => layer.blocks[0]?.blockId === worker.rex?.blockId) &&
+        !(await isTakenOver(worker.id))
+      )
         owned.add(worker.rex.blockId);
     }
     const drawers = visible.filter((l) => l.blocks[0] && owned.has(l.blocks[0].blockId));
@@ -793,6 +797,15 @@ export class RexEvents {
   watch(blockId: string): void {
     this.watched.add(blockId);
     this.start();
+  }
+
+  unwatch(blockId: string): void {
+    this.watched.delete(blockId);
+    if (this.watched.size === 0) {
+      clearTimeout(this.reconnect);
+      this.child?.kill();
+      this.child = undefined;
+    }
   }
 
   private start(): void {

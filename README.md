@@ -110,7 +110,7 @@ Verify these prerequisites before setup:
    rex config reload
    ```
 
-5. Optional: enable hands-free `--bg` completion push-back inside Pi without adding any tool schemas by adding `rex-agents` (or your local clone path) to `~/.pi/agent/settings.json` `packages`. The bundled `src/pi-watch.ts` extension registers zero tools, watches `~/.local/state/rex-agents/workers` only while a background turn for the current Rex pane is running, and delivers finished results as a Pi follow-up message.
+5. Optional: add `rex-agents` (or your local clone path) to `packages` in `~/.pi/agent/settings.json`. The bundled Pi watcher registers no tools. It shows active and waiting workers above the input, batches background results, and skips turns collected by CLI or MCP wait. Press `Ctrl+O` to expand the full report. Startup, resume and reload append pending results without waking the model.
 
 6. Register the optional stdio MCP server fallback.
 
@@ -134,6 +134,20 @@ Verify these prerequisites before setup:
      }
    }
    ```
+
+## Native drawer clicks
+
+Rex's native restore controls bypass Lua shortcuts. For these controls, run **one** event listener per local server: `node src/drawer-guard.ts --all` from this checkout. It listens for view changes, not a polling interval. It recognizes both rex-agents workers and Pi-only subagent runs. It skips unrelated terminals, mixed layers and taken-over workers. Use the same state directory overrides as the parent if using non-default locations. Without the listener, extension shortcuts still manage their own drawers.
+
+On Linux with Rex managed by `rex.service`, use the included user unit (adjust `WorkingDirectory` if your checkout isn't at `~/Code/rex-agents`):
+
+```sh
+install -Dm644 rex/rex-agents-drawers.service ~/.config/systemd/user/rex-agents-drawers.service
+systemctl --user daemon-reload
+systemctl --user enable --now rex-agents-drawers.service
+```
+
+Stop and disable it with `systemctl --user disable --now rex-agents-drawers.service`. To test the native restore path in a disposable session, run `node scripts/check-drawers.mjs`.
 
 ## Using rex-agents
 
@@ -222,20 +236,24 @@ Create `~/.config/rex-agents/config.json` to override default runtime settings. 
   "maxConcurrent": 6,
   "maxDepth": 2,
   "defaultLayout": "drawer",
+  "piNotifications": "compact",
+  "piAutoWake": true,
   "startMinimized": true,
   "keepOpen": false,
   "keepWorkersForDays": 30
 }
 ```
 
-| Field                | Default    | Effect                                                                    |
-| -------------------- | ---------- | ------------------------------------------------------------------------- |
-| `maxConcurrent`      | `6`        | Maximum active workers allowed at once, from `1` to `20`.                 |
-| `maxDepth`           | `2`        | Maximum nesting depth for recursive delegation, from `1` to `5`.          |
-| `defaultLayout`      | `"drawer"` | Default pane layout (`drawer`, `split`, or `tab`).                        |
-| `startMinimized`     | `true`     | Open new floating drawers minimized unless `visible` is true.             |
-| `keepOpen`           | `false`    | Keep ephemeral worker panes open after completion.                        |
-| `keepWorkersForDays` | `30`       | Retention window in days for finished worker metadata, from `1` to `365`. |
+| Field                | Default     | Effect                                                                                                            |
+| -------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------- |
+| `maxConcurrent`      | `6`         | Maximum active workers allowed at once, from `1` to `20`.                                                         |
+| `maxDepth`           | `2`         | Maximum nesting depth for recursive delegation, from `1` to `5`.                                                  |
+| `defaultLayout`      | `"drawer"`  | Default pane layout (`drawer`, `split`, or `tab`).                                                                |
+| `piNotifications`    | `"compact"` | `"full"` expands reports. `"silent"` hides successful batches. Failures stay visible; model content is unchanged. |
+| `piAutoWake`         | `true`      | Set to `false` to append results without requesting another model turn.                                           |
+| `startMinimized`     | `true`      | Open new floating drawers minimized unless `visible` is true.                                                     |
+| `keepOpen`           | `false`     | Keep ephemeral worker panes open after completion.                                                                |
+| `keepWorkersForDays` | `30`        | Retention window in days for finished worker metadata, from `1` to `365`.                                         |
 
 Runtime state lives in `~/.local/state/rex-agents/`. Override that directory with `REX_AGENTS_STATE_DIR` or `XDG_STATE_HOME`.
 

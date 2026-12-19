@@ -30,7 +30,7 @@ import {
   type WorkerRecord,
 } from "./types.ts";
 
-const WORKER_ID_RE = /^[a-f0-9]{12,40}$/;
+export const WORKER_ID_RE = /^[a-f0-9]{12,40}$/;
 
 export function stateDir(): string {
   const override = process.env.REX_AGENTS_STATE_DIR?.trim();
@@ -66,6 +66,9 @@ export function workerPaths(workerId: string) {
     sessionDir: join(dir, "session"),
     takenOver: join(dir, "taken_over"),
     turnPrompt: (seq: number) => join(dir, "turns", `${seq}-prompt.md`),
+    waitClaim: (seq: number, token: string) =>
+      join(dir, "turns", `${seq}-wait-${process.pid}-${token}`),
+    collected: (seq: number) => join(dir, "turns", `${seq}-collected`),
     turnResult: (seq: number) => join(dir, "turns", `${seq}-result.json`),
   };
 }
@@ -166,6 +169,21 @@ export async function writeTurnResultOnce(result: TurnResult): Promise<boolean> 
 export async function readTurnResult(workerId: string, seq: number): Promise<TurnResult | null> {
   const raw = await readJsonOrNull(workerPaths(workerId).turnResult(seq));
   return raw ? parseSchema(TurnResultSchema, raw) : null;
+}
+
+export async function hasActiveWait(workerId: string, seq: number) {
+  const names = await readdir(workerPaths(workerId).turnsDir).catch(() => []);
+  return names.some((name) => {
+    const match = /^(\d+)-wait-(\d+)-[a-f0-9]+$/.exec(name);
+    if (!match || Number(match[1]) !== seq) return false;
+    try {
+      // Ignore orphaned claims left by a killed CLI.
+      process.kill(Number(match[2]), 0);
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 export async function isTakenOver(workerId: string): Promise<boolean> {

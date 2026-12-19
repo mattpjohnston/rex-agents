@@ -1,7 +1,7 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createPiWatchExtension,
   type PiWatchContext,
@@ -16,31 +16,43 @@ import {
   writeTurnResultOnce,
   writeWorker,
 } from "../src/store.ts";
+import { waitForWorkers } from "../src/runtime.ts";
 import type { TurnResult, WorkerRecord } from "../src/types.ts";
 
+type PiRenderer = Parameters<NonNullable<PiWatchExtensionAPI["registerMessageRenderer"]>>[1];
 interface Harness {
   api: PiWatchExtensionAPI;
   ctx: PiWatchContext;
   entries: Array<{ type: string; customType: string; data?: unknown }>;
   messages: Array<{ message: PiWatchMessage; options: PiWatchSendOptions | undefined }>;
-  emit: (event: string) => Promise<void>;
+  emit: (event: string, payload?: object) => Promise<unknown>;
+  renderers: Map<string, PiRenderer>;
+  widgets: Array<string[] | undefined>;
 }
 
 function createHarness(): Harness {
-  const handlers = new Map<
-    string,
-    Array<(event: unknown, ctx: PiWatchContext) => Promise<void> | void>
-  >();
+  const handlers = new Map<string, Array<(event: unknown, ctx: PiWatchContext) => unknown>>();
   const entries: Array<{ type: string; customType: string; data?: unknown }> = [];
   const messages: Array<{ message: PiWatchMessage; options: PiWatchSendOptions | undefined }> = [];
 
+  const renderers = new Map<string, PiRenderer>();
+  const widgets: Array<string[] | undefined> = [];
   const ctx: PiWatchContext = {
+    isIdle: () => true,
+    ui: {
+      setWidget(_key, lines) {
+        widgets.push(lines);
+      },
+    },
     sessionManager: {
       getBranch: () => entries,
     },
   };
 
   const api: PiWatchExtensionAPI = {
+    registerMessageRenderer(key, renderer) {
+      renderers.set(key, renderer);
+    },
     on(event, handler) {
       const list = handlers.get(event) ?? [];
       list.push(handler);
@@ -59,10 +71,17 @@ function createHarness(): Harness {
     ctx,
     entries,
     messages,
-    async emit(event: string) {
+    renderers,
+    widgets,
+    async emit(event: string, payload?: object) {
+      let response: unknown;
       for (const handler of handlers.get(event) ?? []) {
-        await handler({}, ctx);
+        response = await handler(
+          { ...payload, outcome: "completed", entries: [{ type: "custom", customType: "prior" }] },
+          ctx,
+        );
       }
+      return response;
     },
   };
 }
@@ -116,13 +135,33 @@ function makeResult(workerId: string, seq: number, text: string): TurnResult {
   };
 }
 
+async function publish(id: string, status: WorkerRecord["status"] = "completed", seq = 1) {
+  const paths = workerPaths(id);
+  await ensurePrivateDir(paths.turnsDir);
+  await writeWorker(makeWorker({ id, name: "job-" + id[0], status, turnSeq: seq }));
+  await writeTurnPointer(id, {
+    seq,
+    startedAt: Date.now(),
+    promptFile: paths.turnPrompt(seq),
+    background: true,
+  });
+  if (status === "completed" || status === "failed") {
+    await writeTurnResultOnce({
+      ...makeResult(id, seq, "answer-" + id),
+      ...(status === "failed" ? { outcome: "failed" as const, reason: "build failed" } : {}),
+    });
+  }
+}
+
 describe("pi-watch extension", () => {
   let tempDir = "";
   const prevStateDir = process.env.REX_AGENTS_STATE_DIR;
+  const prevConfig = process.env.REX_AGENTS_CONFIG;
 
   beforeEach(async () => {
     tempDir = await mkdtemp(join(tmpdir(), "rex-agents-pi-watch-"));
     process.env.REX_AGENTS_STATE_DIR = tempDir;
+    process.env.REX_AGENTS_CONFIG = join(tempDir, "config.json");
   });
 
   afterEach(async () => {
@@ -131,7 +170,149 @@ describe("pi-watch extension", () => {
     } else {
       process.env.REX_AGENTS_STATE_DIR = prevStateDir;
     }
+    if (prevConfig === undefined) delete process.env.REX_AGENTS_CONFIG;
+    else process.env.REX_AGENTS_CONFIG = prevConfig;
     await rm(tempDir, { recursive: true, force: true });
+  });
+
+  const a = "aaaaaaaaaaaaaaaa";
+  const b = "bbbbbbbbbbbbbbbb";
+
+  it("honors explicit wait receipts per turn even if a result was already discovered", async () => {
+    const h = createHarness();
+    h.ctx.isIdle = () => false;
+    createPiWatchExtension({ parentBlockId: "block-parent" })(h.api);
+    await h.emit("session_start");
+    try {
+      await publish(a);
+      await waitForWorkers([a]);
+      expect(await h.emit("turn_end")).toBeUndefined();
+      expect(h.messages).toHaveLength(0);
+      await publish(a, "completed", 2);
+      const result = await h.emit("turn_end");
+      expect(result).toMatchObject({
+        continue: true,
+        entries: [
+          { customType: "prior" },
+          { type: "custom_message", content: expect.stringContaining("answer-" + a) },
+        ],
+      });
+      expect(await h.emit("agent_before_settle")).toBeUndefined();
+    } finally {
+      await h.emit("session_shutdown");
+    }
+  });
+
+  it("defers a claimed result until a concurrent wait releases it, without blocking peers", async () => {
+    const h = createHarness();
+    h.ctx.isIdle = () => false;
+    createPiWatchExtension({ parentBlockId: "block-parent" })(h.api);
+    await h.emit("session_start");
+    try {
+      await Promise.all([publish(a), publish(b)]);
+      const claim = join(workerPaths(a).turnsDir, `1-wait-${process.pid}-abc`);
+      await writeFile(claim, "");
+      const boundary = JSON.stringify(await h.emit("turn_end"));
+      expect(boundary).toContain("answer-" + b);
+      expect(boundary).not.toContain("answer-" + a);
+      await rm(claim);
+      expect(JSON.stringify(await h.emit("agent_before_settle"))).toContain("answer-" + a);
+    } finally {
+      await h.emit("session_shutdown");
+    }
+  });
+
+  it("surfaces missing completed reports in silent mode and never treats them as collected", async () => {
+    await writeFile(join(tempDir, "config.json"), JSON.stringify({ piNotifications: "silent" }));
+    await publish(a);
+    await rm(workerPaths(a).turnResult(1));
+    await waitForWorkers([a]);
+    const h = createHarness();
+    createPiWatchExtension({ parentBlockId: "block-parent" })(h.api);
+    await h.emit("session_start");
+    try {
+      expect(h.messages[0]?.message.display).toBe(true);
+      expect(h.messages[0]?.message.details?.summary).toMatch(/missing result/i);
+    } finally {
+      await h.emit("session_shutdown");
+    }
+  });
+
+  it("does not wake an aborted parent for an already queued completion", async () => {
+    const h = createHarness();
+    createPiWatchExtension({ parentBlockId: "block-parent" })(h.api);
+    await h.emit("session_start");
+    try {
+      await publish(a);
+      await h.emit("agent_settled", { aborted: true });
+      await vi.waitFor(() => expect(h.messages).toHaveLength(1), { timeout: 2500 });
+      expect(h.messages[0]?.options?.triggerTurn).toBe(false);
+    } finally {
+      await h.emit("session_shutdown");
+    }
+  });
+
+  it("groups idle completions into one wake, with expandable full details", async () => {
+    const h = createHarness();
+    createPiWatchExtension({ parentBlockId: "block-parent" })(h.api);
+    await h.emit("session_start");
+    try {
+      await Promise.all([publish(a), publish(b)]);
+      await vi.waitFor(() => expect(h.messages).toHaveLength(1), { timeout: 3000 });
+      const delivered = h.messages[0];
+      expect(delivered?.options?.triggerTurn).toBe(true);
+      expect(delivered?.message.content).toContain("answer-" + a);
+      expect(delivered?.message.content).toContain("answer-" + b);
+      const render = h.renderers.get("rex-agent-result");
+      if (!render || !delivered) throw Error("Missing result renderer");
+      const lines = (expanded: boolean) =>
+        render(delivered.message, { expanded }, { fg: (_c, s) => s }).render(70);
+      expect(lines(false)).toHaveLength(1);
+      expect(lines(false)[0]).toContain("2");
+      expect(lines(true).join(" ")).toContain("answer-" + a);
+      expect(h.widgets.at(-1)).toBeUndefined();
+    } finally {
+      await h.emit("session_shutdown");
+    }
+  });
+
+  it("keeps successful silent results in model context and makes failures visible", async () => {
+    await writeFile(
+      join(tempDir, "config.json"),
+      JSON.stringify({ piNotifications: "silent", piAutoWake: false }),
+    );
+    const h = createHarness();
+    createPiWatchExtension({ parentBlockId: "block-parent" })(h.api);
+    await h.emit("session_start");
+    try {
+      await publish(a);
+      await vi.waitFor(() => expect(h.messages).toHaveLength(1), { timeout: 3000 });
+      expect(h.messages[0]?.message.display).toBe(false);
+      expect(h.messages[0]?.options?.triggerTurn).toBe(false);
+      await publish(b, "failed");
+      await vi.waitFor(() => expect(h.messages).toHaveLength(2), { timeout: 3000 });
+      expect(h.messages[1]?.message.display).toBe(true);
+      expect(h.messages[1]?.options?.triggerTurn).toBe(false);
+    } finally {
+      await h.emit("session_shutdown");
+    }
+  });
+
+  it("shows one row for active workers, clears it after takeover and never wakes for it", async () => {
+    await publish(a, "working");
+    await publish(b, "waiting");
+    const h = createHarness();
+    createPiWatchExtension({ parentBlockId: "block-parent", settleTurn: async () => null })(h.api);
+    await h.emit("session_start");
+    try {
+      expect(h.widgets.at(-1)).toHaveLength(1);
+      expect(h.widgets.at(-1)?.[0]).toMatch(/waiting/i);
+      await Promise.all([publish(a, "taken_over"), publish(b, "cancelled")]);
+      await vi.waitFor(() => expect(h.widgets.at(-1)).toBeUndefined());
+      expect(h.messages).toHaveLength(0);
+    } finally {
+      await h.emit("session_shutdown");
+    }
   });
 
   it("does not attach inside a worker child or outside Rex", async () => {
@@ -205,7 +386,7 @@ describe("pi-watch extension", () => {
     expect(h.messages).toHaveLength(1);
     expect(h.messages[0]?.message.customType).toBe("rex-agent-result");
     expect(h.messages[0]?.message.content).toContain("All checks look solid.");
-    expect(h.messages[0]?.options).toEqual({ triggerTurn: true, deliverAs: "followUp" });
+    expect(h.messages[0]?.options?.triggerTurn).toBe(false);
     expect(h.entries).toHaveLength(1);
 
     // Reloading the session branch does not double-deliver the same turn.

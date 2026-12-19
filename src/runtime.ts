@@ -728,6 +728,7 @@ async function waitForWorkerTurn(
     const fresh = await readWorker(initialWorker.id);
     const reconciled = await reconcileWorker(fresh);
     const result = await readTurnResult(reconciled.id, targetSeq);
+    if (reconciled.turnSeq !== targetSeq) return { done: true, worker: reconciled, result };
     if (result && ACTIVE_SLOT_STATUSES.has(reconciled.status)) {
       const finalized = await finalizeTurn(reconciled, result);
       return { done: true, worker: finalized, result };
@@ -1259,28 +1260,39 @@ export async function waitForWorkers(
     return found;
   });
 
-  const outcomes = await Promise.all(
-    targets.map((w) => waitForWorkerTurn(w, w.turnSeq, options?.timeoutSeconds)),
-  );
-  return outcomes.map((outcome) => buildReport(outcome.worker, outcome.result));
+  // Reserve the entire batch: a fast worker can finish long before its peers.
+  const token = randomBytes(8).toString("hex");
+  const claims = targets.map((w) => workerPaths(w.id).waitClaim(w.turnSeq, token));
+  try {
+    for (const path of claims) await atomicWriteText(path, "");
+    const outcomes = await Promise.all(
+      targets.map((w) => waitForWorkerTurn(w, w.turnSeq, options?.timeoutSeconds)),
+    );
+    const reports = outcomes.map(({ worker, result }) => buildReport(worker, result));
+    for (const [index, { worker, result }] of reports.entries()) {
+      // A timeout or a missing answer must not consume a future result.
+      if (result) await atomicWriteText(workerPaths(worker.id).collected(result.seq), "wait\n");
+      else if (worker.status === "failed" && targets[index]?.turnSeq === worker.turnSeq)
+        await atomicWriteText(workerPaths(worker.id).collected(worker.turnSeq), "wait\n");
+    }
+    return reports;
+  } finally {
+    await Promise.all(claims.map((path) => rm(path, { force: true })));
+  }
 }
 
 export async function settleBackgroundTurn(
   workerId: string,
   targetSeq: number,
+  refresh = false,
 ): Promise<TurnOutcomeReport | null> {
   const fresh = await readWorkerOrNull(workerId);
-  if (!fresh) return null;
+  if (!fresh || fresh.turnSeq !== targetSeq || fresh.status === "starting") return null;
   const result = await readTurnResult(fresh.id, targetSeq);
-  if (!result && !isTerminalStatus(fresh.status)) {
-    return null;
-  }
+  if (!result && !refresh && !isTerminalStatus(fresh.status)) return null;
   const reconciled = await reconcileWorker(fresh);
-  if (result && ACTIVE_SLOT_STATUSES.has(reconciled.status)) {
-    const finalized = await finalizeTurn(reconciled, result);
-    return buildReport(finalized, result);
-  }
-  return buildReport(reconciled, result);
+  if (!result && !isTerminalStatus(reconciled.status) && reconciled.status !== "idle") return null;
+  return buildReport(reconciled, result ?? (await readTurnResult(fresh.id, targetSeq)));
 }
 
 export async function listSessionWorkers(options?: {
