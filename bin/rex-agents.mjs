@@ -1,6 +1,11 @@
 #!/usr/bin/env node
-import { main } from "../src/cli.ts";
-import { errorText } from "../src/types.ts";
+import { existsSync } from "node:fs";
+
+// Linked checkouts use the source. npm packages omit cli.ts because Node
+// won't strip types under node_modules.
+const source = existsSync(new URL("../src/cli.ts", import.meta.url));
+const { main } = source ? await import("../src/cli.ts") : await import("../dist/cli.js");
+const { errorText } = source ? await import("../src/types.ts") : await import("../dist/types.js");
 
 const BUGS_URL = "https://github.com/mattpjohnston/rex-agents/issues";
 

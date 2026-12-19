@@ -40,7 +40,7 @@ interface AgentAdapter {
 const MAX_INLINE_PROMPT_BYTES = 32 * 1024;
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REX_AGENTS_BIN = resolve(SRC_DIR, "..", "bin", "rex-agents.mjs");
-const PI_REPORTER_PATH = resolve(SRC_DIR, "pi-reporter.ts");
+const PI_REPORTER_PATH = resolve(SRC_DIR, "..", "src", "pi-reporter.ts");
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
