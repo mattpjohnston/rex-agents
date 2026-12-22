@@ -290,7 +290,7 @@ describe("codex adapter", () => {
       "-s",
       "read-only",
       "-a",
-      "on-request",
+      "never",
       "Implement the parser",
     ]);
 
@@ -306,10 +306,6 @@ describe("codex adapter", () => {
     const { cliArgs: writeArgs } = stripEnvPrefix(writeLargeSpec.argv);
     expect(writeArgs).toEqual([
       "/stub/codex",
-      "-s",
-      "workspace-write",
-      "-a",
-      "on-request",
       "-c",
       'model_reasoning_effort="minimal"',
       `Read and follow the instructions in ${makeOptions().promptFile}`,
@@ -512,7 +508,7 @@ describe("remote adapter launch", () => {
     expect(codexSpec.argv).toEqual([
       "/bin/sh",
       "-lc",
-      "cd -- '/srv/app' && exec 'codex' '-s' 'workspace-write' '-a' 'on-request' '-m' 'gpt-5.4' '-c' 'model_reasoning_effort=\"high\"' 'Run tests'",
+      "cd -- '/srv/app' && exec 'codex' '-m' 'gpt-5.4' '-c' 'model_reasoning_effort=\"high\"' 'Run tests'",
     ]);
 
     const agySpec = await buildAdapterLaunch(
