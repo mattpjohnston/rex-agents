@@ -220,13 +220,10 @@ const codexAdapter: AgentAdapter = {
       args.push("resume", options.continueSessionId);
     }
 
-    if (options.access === "read") {
+    if (options.access !== "write") {
       args.push("-s", "read-only", "-a", "never");
-    } else if (options.access === "inspect") {
-      args.push("-s", "read-only", "-a", "on-request");
-    } else {
-      args.push("-s", "workspace-write", "-a", "on-request");
     }
+    // Write workers follow the user's own Codex approval and sandbox config.
 
     if (options.model) {
       args.push("-m", options.model);
