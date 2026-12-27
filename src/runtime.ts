@@ -1057,6 +1057,7 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
       effort: input.effort ?? null,
       continueSessionId: prevWorker?.sessionId ?? null,
       rexAgentsBin: defaultRexAgentsBin(),
+      suppressDoneNotifications: config.suppressDoneNotifications,
       remote: Boolean(host),
     });
     const { location, actualLayout } = await openWorkerPane({
@@ -1195,6 +1196,7 @@ export async function sendToWorker(
       const sessionId = host
         ? (worker.rex?.sessionId ?? (await ensureRemoteSession(host)))
         : (worker.parentSessionId ?? (await requireLocalRex()).sessionId);
+      const config = await readConfig();
       const spec = await buildAdapterLaunch({
         workerId: worker.id,
         name: worker.name,
@@ -1210,6 +1212,7 @@ export async function sendToWorker(
         effort: worker.effort,
         continueSessionId: worker.sessionId,
         rexAgentsBin: defaultRexAgentsBin(),
+        suppressDoneNotifications: config.suppressDoneNotifications,
         remote: Boolean(host),
       });
       const { location, actualLayout } = await openWorkerPane({

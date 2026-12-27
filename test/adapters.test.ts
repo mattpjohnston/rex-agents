@@ -24,6 +24,7 @@ const ENV_KEYS = [
   "REX_AGENTS_CODEX",
   "REX_AGENTS_PI",
   "REX_AGENTS_AGY",
+  "REX_AGENTS_PYTHON3",
 ] as const;
 
 async function createExecutableStub(dir: string, name: string): Promise<string> {
@@ -84,6 +85,7 @@ beforeEach(async () => {
   delete process.env.REX_AGENTS_CODEX;
   delete process.env.REX_AGENTS_PI;
   delete process.env.REX_AGENTS_AGY;
+  delete process.env.REX_AGENTS_PYTHON3;
 });
 
 afterEach(async () => {
@@ -162,6 +164,40 @@ describe("buildAdapterLaunch and environment wrapping", () => {
     const spec = await buildAdapterLaunch(makeOptions({ agent: "codex" }));
     const { cliArgs } = stripEnvPrefix(spec.argv);
     expect(cliArgs[0]).toBe(overrideStub);
+  });
+
+  it("wraps local launches with pty-filter.py when suppressDoneNotifications is true and skips it for false, remote, or missing python3", async () => {
+    const codexStub = await createExecutableStub(binDir, "codex");
+    const pyStub = await createExecutableStub(binDir, "python3");
+
+    const wrapped = await buildAdapterLaunch(
+      makeOptions({ agent: "codex", suppressDoneNotifications: true }),
+    );
+    const { cliArgs } = stripEnvPrefix(wrapped.argv);
+    expect(cliArgs[0]).toBe(pyStub);
+    expect(cliArgs[1]).toBe("-B");
+    expect(cliArgs[2]?.endsWith("bin/pty-filter.py")).toBe(true);
+    expect(cliArgs[3]).toBe("--taken-over");
+    expect(cliArgs[4]).toBe(join(stateRoot, "workers", "aabbccddeeff00112233", "taken_over"));
+    expect(cliArgs[5]).toBe("--");
+    expect(cliArgs[6]).toBe(codexStub);
+
+    const unwrapped = await buildAdapterLaunch(
+      makeOptions({ agent: "codex", suppressDoneNotifications: false }),
+    );
+    expect(stripEnvPrefix(unwrapped.argv).cliArgs[0]).toBe(codexStub);
+
+    const remote = await buildAdapterLaunch(
+      makeOptions({ agent: "codex", suppressDoneNotifications: true, remote: true }),
+    );
+    expect(remote.argv.slice(0, 2)).toEqual(["/bin/sh", "-lc"]);
+    expect(remote.argv[2]).not.toContain("pty-filter.py");
+
+    process.env.REX_AGENTS_PYTHON3 = join(tempDir, "missing-python3");
+    const fallback = await buildAdapterLaunch(
+      makeOptions({ agent: "codex", suppressDoneNotifications: true }),
+    );
+    expect(stripEnvPrefix(fallback.argv).cliArgs[0]).toBe(codexStub);
   });
 });
 
