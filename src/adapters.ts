@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { stateDir } from "./store.ts";
+import { stateDir, WORKER_ID_RE, workerPaths } from "./store.ts";
 import type { AccessMode, AgentKind, EffortLevel, WorkerLifecycle } from "./types.ts";
 
 export interface AdapterLaunchOptions {
@@ -20,6 +20,7 @@ export interface AdapterLaunchOptions {
   effort?: EffortLevel | null;
   continueSessionId?: string | null;
   rexAgentsBin?: string;
+  suppressDoneNotifications?: boolean;
   remote?: boolean;
 }
 
@@ -40,7 +41,13 @@ interface AgentAdapter {
 const MAX_INLINE_PROMPT_BYTES = 32 * 1024;
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REX_AGENTS_BIN = resolve(SRC_DIR, "..", "bin", "rex-agents.mjs");
+const PTY_FILTER_PATH = resolve(SRC_DIR, "..", "bin", "pty-filter.py");
 const PI_REPORTER_PATH = resolve(SRC_DIR, "..", "src", "pi-reporter.ts");
+const FALLBACK_PYTHON3_PATHS = [
+  "/usr/bin/python3",
+  "/usr/local/bin/python3",
+  "/opt/homebrew/bin/python3",
+] as const;
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
@@ -94,8 +101,54 @@ function wrapRemoteLaunch(cwd: string | undefined, cliArgs: string[]): AdapterLa
   };
 }
 
-function finalizeLaunch(options: AdapterLaunchOptions, cliArgs: string[]): AdapterLaunchSpec {
-  return options.remote ? wrapRemoteLaunch(options.cwd, cliArgs) : wrapWithEnv(options, cliArgs);
+async function findPython3(): Promise<string | null> {
+  const override = process.env.REX_AGENTS_PYTHON3?.trim();
+  if (override) {
+    try {
+      return await findExecutable(override);
+    } catch {
+      return null;
+    }
+  }
+  try {
+    return await findExecutable("python3");
+  } catch {
+    for (const candidate of FALLBACK_PYTHON3_PATHS) {
+      if (await isExecutableFile(candidate)) return candidate;
+    }
+    return null;
+  }
+}
+
+async function maybeWrapPtyFilter(
+  options: AdapterLaunchOptions,
+  cliArgs: string[],
+): Promise<string[]> {
+  if (options.remote || !options.suppressDoneNotifications) return cliArgs;
+  try {
+    const info = await stat(PTY_FILTER_PATH);
+    if (!info.isFile()) return cliArgs;
+  } catch {
+    return cliArgs;
+  }
+  const python3 = await findPython3();
+  if (!python3) return cliArgs;
+  const prefix = [python3, "-B", PTY_FILTER_PATH];
+  if (WORKER_ID_RE.test(options.workerId)) {
+    prefix.push("--taken-over", workerPaths(options.workerId).takenOver);
+  }
+  return [...prefix, "--", ...cliArgs];
+}
+
+async function finalizeLaunch(
+  options: AdapterLaunchOptions,
+  cliArgs: string[],
+): Promise<AdapterLaunchSpec> {
+  if (options.remote) {
+    return wrapRemoteLaunch(options.cwd, cliArgs);
+  }
+  const wrappedArgs = await maybeWrapPtyFilter(options, cliArgs);
+  return wrapWithEnv(options, wrappedArgs);
 }
 
 function mapClaudeOrAgyEffort(effort: EffortLevel): "low" | "medium" | "high" | "xhigh" | "max" {
@@ -205,7 +258,7 @@ const claudeAdapter: AgentAdapter = {
       args.push(promptFileInstruction(options.promptFile));
     }
 
-    return Promise.resolve(finalizeLaunch(options, args));
+    return finalizeLaunch(options, args);
   },
 };
 
@@ -248,7 +301,7 @@ const codexAdapter: AgentAdapter = {
       args.push(promptArg);
     }
 
-    return Promise.resolve(finalizeLaunch(options, args));
+    return finalizeLaunch(options, args);
   },
   buildQueueArgv(sessionId, message, binPath) {
     return [binPath, "queue", "--thread", sessionId, "--message", message];
@@ -283,7 +336,7 @@ const agyAdapter: AgentAdapter = {
         : promptFileInstruction(options.promptFile);
     args.push("-i", promptArg);
 
-    return Promise.resolve(finalizeLaunch(options, args));
+    return finalizeLaunch(options, args);
   },
 };
 
@@ -337,7 +390,7 @@ const piAdapter: AgentAdapter = {
       args.push(`@${options.promptFile}`);
     }
 
-    return Promise.resolve(finalizeLaunch(options, args));
+    return finalizeLaunch(options, args);
   },
 };
 
@@ -369,7 +422,7 @@ const opencodeAdapter: AgentAdapter = {
         : promptFileInstruction(options.promptFile);
     args.push("--prompt", promptArg);
 
-    return Promise.resolve(finalizeLaunch(options, args));
+    return finalizeLaunch(options, args);
   },
 };
 
@@ -405,7 +458,7 @@ const copilotAdapter: AgentAdapter = {
         : promptFileInstruction(options.promptFile);
     args.push("-i", promptArg);
 
-    return Promise.resolve(finalizeLaunch(options, args));
+    return finalizeLaunch(options, args);
   },
 };
 

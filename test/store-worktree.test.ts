@@ -103,15 +103,21 @@ describe("store and worktree", () => {
     const cfgDefault = await readConfig();
     expect(cfgDefault.maxConcurrent).toBe(6);
     expect(cfgDefault.defaultLayout).toBe("drawer");
+    expect(cfgDefault.suppressDoneNotifications).toBe(true);
 
     await writeFile(
       join(rootDir, "config.json"),
-      JSON.stringify({ maxConcurrent: 3, defaultLayout: "split" }),
+      JSON.stringify({
+        maxConcurrent: 3,
+        defaultLayout: "split",
+        suppressDoneNotifications: false,
+      }),
       "utf8",
     );
     const cfgCustom = await readConfig();
     expect(cfgCustom.maxConcurrent).toBe(3);
     expect(cfgCustom.defaultLayout).toBe("split");
+    expect(cfgCustom.suppressDoneNotifications).toBe(false);
 
     await writeFile(join(rootDir, "config.json"), "{invalid json", "utf8");
     await expect(readConfig()).rejects.toThrow();

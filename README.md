@@ -238,22 +238,24 @@ Create `~/.config/rex-agents/config.json` to override default runtime settings. 
   "defaultLayout": "drawer",
   "piNotifications": "compact",
   "piAutoWake": true,
+  "suppressDoneNotifications": true,
   "startMinimized": true,
   "keepOpen": false,
   "keepWorkersForDays": 30
 }
 ```
 
-| Field                | Default     | Effect                                                                                                            |
-| -------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------- |
-| `maxConcurrent`      | `6`         | Maximum active workers allowed at once, from `1` to `20`.                                                         |
-| `maxDepth`           | `2`         | Maximum nesting depth for recursive delegation, from `1` to `5`.                                                  |
-| `defaultLayout`      | `"drawer"`  | Default pane layout (`drawer`, `split`, or `tab`).                                                                |
-| `piNotifications`    | `"compact"` | `"full"` expands reports. `"silent"` hides successful batches. Failures stay visible; model content is unchanged. |
-| `piAutoWake`         | `true`      | Set to `false` to append results without requesting another model turn.                                           |
-| `startMinimized`     | `true`      | Open new floating drawers minimized unless `visible` is true.                                                     |
-| `keepOpen`           | `false`     | Keep ephemeral worker panes open after completion.                                                                |
-| `keepWorkersForDays` | `30`        | Retention window in days for finished worker metadata, from `1` to `365`.                                         |
+| Field                       | Default     | Effect                                                                                                                                        |
+| --------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `maxConcurrent`             | `6`         | Maximum active workers allowed at once, from `1` to `20`.                                                                                     |
+| `maxDepth`                  | `2`         | Maximum nesting depth for recursive delegation, from `1` to `5`.                                                                              |
+| `defaultLayout`             | `"drawer"`  | Default pane layout (`drawer`, `split`, or `tab`).                                                                                            |
+| `piNotifications`           | `"compact"` | `"full"` expands reports. `"silent"` hides successful batches. Failures stay visible; model content is unchanged.                             |
+| `piAutoWake`                | `true`      | Set to `false` to append results without requesting another model turn.                                                                       |
+| `suppressDoneNotifications` | `true`      | Rewrite worker OSC 7501 `done` status to `idle`/`clear` and drop OSC 777/9 desktop notifications while keeping `blocked` and `error` visible. |
+| `startMinimized`            | `true`      | Open new floating drawers minimized unless `visible` is true.                                                                                 |
+| `keepOpen`                  | `false`     | Keep ephemeral worker panes open after completion.                                                                                            |
+| `keepWorkersForDays`        | `30`        | Retention window in days for finished worker metadata, from `1` to `365`.                                                                     |
 
 Runtime state lives in `~/.local/state/rex-agents/`. Override that directory with `REX_AGENTS_STATE_DIR` or `XDG_STATE_HOME`.
 
