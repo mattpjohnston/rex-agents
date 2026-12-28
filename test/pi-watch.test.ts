@@ -1,3 +1,4 @@
+import { watch, type FSWatcher } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -476,6 +477,47 @@ describe("pi-watch extension", () => {
 
     expect(h.messages).toHaveLength(1);
     expect(h.messages[0]?.message.content).toContain("Late worker done.");
+
+    await h.emit("session_shutdown");
+  });
+
+  it("does not watch and immediately close worker directories that already have worker.json", async () => {
+    const foreignId = "1111111111111111";
+    const doneId = "2222222222222222";
+    const corruptId = "3333333333333333";
+    const pendingId = "4444444444444444";
+
+    await writeWorker(
+      makeWorker({ id: foreignId, parentBlockId: "block-other", status: "completed" }),
+    );
+    await writeWorker(
+      makeWorker({ id: doneId, parentBlockId: "block-parent", status: "completed" }),
+    );
+    await ensurePrivateDir(workerPaths(corruptId).dir);
+    await writeFile(workerPaths(corruptId).record, "{invalid json");
+    await ensurePrivateDir(workerPaths(pendingId).dir);
+
+    const watched: string[] = [];
+    const closed: string[] = [];
+    const h = createHarness();
+    createPiWatchExtension({
+      parentBlockId: "block-parent",
+      isWorkerChild: false,
+      watch(path, listener) {
+        watched.push(path);
+        const handle: FSWatcher = watch(path, listener);
+        const origClose = handle.close.bind(handle);
+        handle.close = () => {
+          closed.push(path);
+          origClose();
+        };
+        return handle;
+      },
+    })(h.api);
+
+    await h.emit("session_start");
+    expect(watched).toEqual([join(tempDir, "workers"), workerPaths(pendingId).dir]);
+    expect(closed).toEqual([]);
 
     await h.emit("session_shutdown");
   });
