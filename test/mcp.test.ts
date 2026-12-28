@@ -440,24 +440,34 @@ describe("setup helper", () => {
     await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   });
 
-  it("idempotently merges Codex and Antigravity Stop hooks while preserving existing hooks", async () => {
+  it("idempotently installs and updates the four completion hooks in temporary paths", async () => {
     const dir = await mkdtemp(join(tmpdir(), "rex-agents-setup-"));
     dirs.push(dir);
     const codexPath = join(dir, "codex", "hooks.json");
     const agyPath = join(dir, "gemini", "hooks.json");
+    const copilotPath = join(dir, "copilot", "hooks", "rex-agents.json");
+    const opencodePath = join(dir, "opencode", "plugins", "rex-agents.js");
+    const paths = {
+      codexHooksPath: codexPath,
+      agyHooksPath: agyPath,
+      copilotHooksPath: copilotPath,
+      opencodePluginPath: opencodePath,
+    };
     const binPath = join(dir, "bin", "rex-agents.mjs");
 
     const dry = await applyHooksSetup({
-      codexHooksPath: codexPath,
-      agyHooksPath: agyPath,
+      ...paths,
       binPath,
       dryRun: true,
     });
     expect(dry.dryRun).toBe(true);
     expect(dry.codex.status).toBe("added");
     expect(dry.agy.status).toBe("added");
-    await expect(readFile(codexPath, "utf8")).rejects.toThrow();
-    await expect(readFile(agyPath, "utf8")).rejects.toThrow();
+    expect(dry.copilot.status).toBe("added");
+    expect(dry.opencode.status).toBe("added");
+    for (const path of Object.values(paths)) {
+      await expect(readFile(path, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    }
 
     const existingCodex = {
       hooks: {
@@ -484,13 +494,11 @@ describe("setup helper", () => {
     await writeFile(codexPath, JSON.stringify(existingCodex, null, 2));
     await writeFile(agyPath, JSON.stringify(existingAgy, null, 2));
 
-    const first = await applyHooksSetup({
-      codexHooksPath: codexPath,
-      agyHooksPath: agyPath,
-      binPath,
-    });
+    const first = await applyHooksSetup({ ...paths, binPath });
     expect(first.codex.status).toBe("added");
     expect(first.agy.status).toBe("added");
+    expect(first.copilot).toMatchObject({ path: copilotPath, status: "added" });
+    expect(first.opencode).toMatchObject({ path: opencodePath, status: "added" });
 
     const codexAfterFirst = JSON.parse(await readFile(codexPath, "utf8")) as {
       hooks: {
@@ -515,13 +523,24 @@ describe("setup helper", () => {
       `${posixQuote(process.execPath)} ${posixQuote(binPath)} hook agy-stop`,
     );
 
-    const second = await applyHooksSetup({
-      codexHooksPath: codexPath,
-      agyHooksPath: agyPath,
-      binPath,
+    const copilotAfterFirst = await readFile(copilotPath, "utf8");
+    const opencodeAfterFirst = await readFile(opencodePath, "utf8");
+    expect(JSON.parse(copilotAfterFirst)).toMatchObject({
+      hooks: {
+        agentStop: [
+          { bash: `${posixQuote(process.execPath)} ${posixQuote(binPath)} hook copilot-stop` },
+        ],
+      },
     });
+    expect(opencodeAfterFirst).toContain(`const REX_AGENTS_BIN = ${JSON.stringify(binPath)};`);
+
+    const second = await applyHooksSetup({ ...paths, binPath });
     expect(second.codex.status).toBe("unchanged");
     expect(second.agy.status).toBe("unchanged");
+    expect(second.copilot.status).toBe("unchanged");
+    expect(second.opencode.status).toBe("unchanged");
+    expect(await readFile(copilotPath, "utf8")).toBe(copilotAfterFirst);
+    expect(await readFile(opencodePath, "utf8")).toBe(opencodeAfterFirst);
 
     const codexAfterSecond = JSON.parse(
       await readFile(codexPath, "utf8"),
@@ -531,13 +550,11 @@ describe("setup helper", () => {
     expect(agyAfterSecond["rex-agents"].Stop).toHaveLength(1);
 
     const newBinPath = join(dir, "new's bin", "rex-agents.mjs");
-    const third = await applyHooksSetup({
-      codexHooksPath: codexPath,
-      agyHooksPath: agyPath,
-      binPath: newBinPath,
-    });
+    const third = await applyHooksSetup({ ...paths, binPath: newBinPath });
     expect(third.codex.status).toBe("updated");
     expect(third.agy.status).toBe("updated");
+    expect(third.copilot.status).toBe("updated");
+    expect(third.opencode.status).toBe("updated");
 
     const codexAfterThird = JSON.parse(await readFile(codexPath, "utf8")) as typeof codexAfterFirst;
     const agyAfterThird = JSON.parse(await readFile(agyPath, "utf8")) as typeof agyAfterFirst;
@@ -548,6 +565,16 @@ describe("setup helper", () => {
     expect(agyAfterThird["rex-agents"].Stop).toHaveLength(1);
     expect(agyAfterThird["rex-agents"].Stop[0]?.command).toBe(
       `${posixQuote(process.execPath)} ${posixQuote(newBinPath)} hook agy-stop`,
+    );
+    expect(JSON.parse(await readFile(copilotPath, "utf8"))).toMatchObject({
+      hooks: {
+        agentStop: [
+          { bash: `${posixQuote(process.execPath)} ${posixQuote(newBinPath)} hook copilot-stop` },
+        ],
+      },
+    });
+    expect(await readFile(opencodePath, "utf8")).toContain(
+      `const REX_AGENTS_BIN = ${JSON.stringify(newBinPath)};`,
     );
   });
 
