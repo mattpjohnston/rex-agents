@@ -194,6 +194,17 @@ export function formatWorkerInspection(data: WorkerInspection): string {
     `Worker: ${worker.name} [${worker.agent}] (${worker.id})`,
     `Status: ${worker.status} · layout=${worker.layout} · lifecycle=${worker.lifecycle} · turn=${worker.turnSeq}`,
   ];
+  const policy = worker.launchPolicy;
+  lines.push(`Access: requested=${worker.access} · launch=${policy?.access ?? "unknown"}`);
+  if (policy) {
+    lines.push(
+      `Permissions at launch: ${policy.permissions} · shell=${policy.shell}`,
+      `Tools: ${policy.tools}`,
+    );
+    if (policy.flags.length) lines.push(`Access flags: ${policy.flags.join(" ")}`);
+  }
+  if (latestResult?.permissionMode)
+    lines.push(`Reported mode at turn #${latestResult.seq}: ${latestResult.permissionMode}`);
   if (worker.host) lines.push(`Host: ${worker.host}`);
   if (worker.cwd) lines.push(`CWD: ${worker.cwd}`);
   if (branch) lines.push(`Branch: ${branch}`);
@@ -230,6 +241,8 @@ function formatWorkerReport(worker: WorkerRecord, result?: TurnResult | null): s
     `[${worker.name}] (${worker.agent}, ${worker.lifecycle}, ${worker.status}) id=${worker.id.slice(0, 12)}` +
       (result ? ` · turn ${result.seq}` : ""),
   );
+  if (worker.launchPolicy?.access === "yolo")
+    lines.push(`access: ${worker.access} · local YOLO (full tools)`);
   if (result) {
     if (result.outcome !== worker.status) lines.push(`outcome: ${result.outcome}`);
     if (result.reason && result.reason !== worker.diagnostic)
@@ -948,7 +961,7 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
   }
 
   const lifecycle: WorkerLifecycle = input.lifecycle ?? "ephemeral";
-  const access: AccessMode = input.access ?? "write";
+  const access: AccessMode = input.access ?? prevWorker?.access ?? "write";
   const requestedLayout: LayoutMode = input.layout ?? config.defaultLayout;
   const startMinimized = input.visible !== undefined ? !input.visible : config.startMinimized;
   const keepOpen = input.keepOpen ?? config.keepOpen;
@@ -1043,6 +1056,7 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
   let launched: WorkerRecord;
   try {
     const spec = await buildAdapterLaunch({
+      localYolo: config.localYolo,
       workerId: id,
       name,
       agent: input.agent,
@@ -1074,6 +1088,7 @@ export async function delegateWorker(input: DelegateInput): Promise<TurnOutcomeR
     });
     launched = {
       ...initialRecord,
+      launchPolicy: spec.policy,
       rex: location,
       layout: actualLayout,
       status: "working",
@@ -1198,6 +1213,7 @@ export async function sendToWorker(
         : (worker.parentSessionId ?? (await requireLocalRex()).sessionId);
       const config = await readConfig();
       const spec = await buildAdapterLaunch({
+        localYolo: config.localYolo,
         workerId: worker.id,
         name: worker.name,
         agent: worker.agent,
@@ -1229,6 +1245,7 @@ export async function sendToWorker(
       });
       updated = {
         ...updated,
+        launchPolicy: spec.policy,
         cwd: relaunchCwd,
         rex: location,
         layout: actualLayout,

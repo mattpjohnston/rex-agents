@@ -18,6 +18,20 @@ export const AccessMode = Type.Union([
 ]);
 export type AccessMode = Static<typeof AccessMode>;
 
+const LaunchPolicySchema = Type.Object({
+  access: Type.Union([AccessMode, Type.Literal("yolo")]),
+  permissions: Type.String(),
+  flags: Type.Array(Type.String()),
+  shell: Type.Union([
+    Type.Literal("enabled"),
+    Type.Literal("disabled"),
+    Type.Literal("read-only"),
+    Type.Literal("plan"),
+  ]),
+  tools: Type.String(),
+});
+export type LaunchPolicy = Static<typeof LaunchPolicySchema>;
+
 export const LayoutMode = Type.Union([
   Type.Literal("drawer"),
   Type.Literal("split"),
@@ -94,6 +108,7 @@ export const WorkerRecordSchema = Type.Object({
   agent: AgentKind,
   lifecycle: WorkerLifecycle,
   access: AccessMode,
+  launchPolicy: Type.Optional(LaunchPolicySchema),
   layout: LayoutMode,
   startMinimized: Type.Boolean(),
   keepOpen: Type.Boolean(),
@@ -142,6 +157,7 @@ export const TurnResultSchema = Type.Object({
   seq: Type.Integer({ minimum: 1 }),
   outcome: TurnOutcome,
   assistantText: Type.String(),
+  permissionMode: Type.Optional(Type.String()),
   reason: Type.Union([Type.String(), Type.Null()]),
   sessionId: Type.Union([Type.String(), Type.Null()]),
   transcriptPath: Type.Union([Type.String(), Type.Null()]),
@@ -154,6 +170,7 @@ export const ConfigSchema = Type.Object(
     maxConcurrent: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })),
     maxDepth: Type.Optional(Type.Integer({ minimum: 1, maximum: 5 })),
     defaultLayout: Type.Optional(LayoutMode),
+    localYolo: Type.Optional(Type.Boolean()),
     piNotifications: Type.Optional(
       Type.Union([Type.Literal("compact"), Type.Literal("full"), Type.Literal("silent")]),
     ),
@@ -172,6 +189,7 @@ export const DEFAULT_CONFIG: Config = {
   maxConcurrent: 6,
   maxDepth: 2,
   defaultLayout: "drawer",
+  localYolo: false,
   piNotifications: "compact",
   piAutoWake: true,
   suppressDoneNotifications: true,

@@ -14,8 +14,8 @@ Use the `rex-agents` CLI commands `run`, `send`, `list`, `wait`, `inspect`, `can
 Pass multi-line prompts or prompts with code, quotes, backticks, or `$` variables through a single-quoted heredoc `<<'EOF'` or `--file <path>`. A single-quoted heredoc prevents shell variable expansion and quote breakage.
 
 ```sh
-rex-agents run codex --name review --access read <<'EOF'
-Review the current diff for race conditions.
+rex-agents run codex --name review --access inspect <<'EOF'
+Review the current diff for race conditions without editing files.
 Check `$HOME` path handling and backtick quoting.
 EOF
 
@@ -23,7 +23,7 @@ rex-agents send backend <<'EOF'
 Add unit tests for signature verification.
 EOF
 
-rex-agents run claude --name audit --access read --file /tmp/prompt.md
+rex-agents run claude --name audit --access inspect --file /tmp/prompt.md
 ```
 
 Fall back to the `rex-agents` MCP tools `rex_delegate`, `rex_worker_send`, and `rex_worker_control` when `rex-agents` is not on `PATH`, or when the shell sandbox blocks access to Rex or `~/.local/state/rex-agents`.
@@ -54,7 +54,9 @@ For parallel writers or long tasks that may exceed a shell tool timeout, pass `-
 ## Safety rules
 
 - Pass `--worktree` on the CLI, or `worktree: true` in MCP, whenever two write workers target the same git repository.
-- Pass `--access read` or `--access inspect` on the CLI, or `access: "read"` or `access: "inspect"` in MCP, for reviews, research, and audits.
+- Use `--access inspect` (MCP `access: "inspect"`) for reviews, research, and audits. Tell the worker to report findings without changing files. Use `write` for implementation.
+- Reserve `--access read` for explicitly restricted tasks. It disables the shell in Claude, Pi and Copilot, uses a read-only sandbox in Codex, and selects Plan in Antigravity and OpenCode.
+- When `localYolo` is enabled, local `inspect` and `write` workers both have full tools. An inspector can modify files. Use `rex-agents inspect <worker>` to see the launch permissions, shell and tool restrictions.
 - Respect the user's configured models and local CLI subscriptions.
 
 ## Quiet layout by default

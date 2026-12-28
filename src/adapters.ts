@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { launchPolicy } from "./access.ts";
 import { stateDir, WORKER_ID_RE, workerPaths } from "./store.ts";
 import type { AccessMode, AgentKind, EffortLevel, WorkerLifecycle } from "./types.ts";
 
@@ -22,11 +23,16 @@ export interface AdapterLaunchOptions {
   rexAgentsBin?: string;
   suppressDoneNotifications?: boolean;
   remote?: boolean;
+  localYolo?: boolean;
 }
 
-interface AdapterLaunchSpec {
+interface Command {
   argv: string[];
   env: Record<string, string>;
+}
+
+interface AdapterLaunchSpec extends Command {
+  policy: ReturnType<typeof launchPolicy>;
 }
 
 interface AgentAdapter {
@@ -82,7 +88,7 @@ function buildWorkerEnv(options: AdapterLaunchOptions): Record<string, string> {
   return env;
 }
 
-function wrapWithEnv(options: AdapterLaunchOptions, cliArgs: string[]): AdapterLaunchSpec {
+function wrapWithEnv(options: AdapterLaunchOptions, cliArgs: string[]): Command {
   const env = buildWorkerEnv(options);
   const envEntries = Object.entries(env).map(([key, value]) => `${key}=${value}`);
   return {
@@ -91,7 +97,7 @@ function wrapWithEnv(options: AdapterLaunchOptions, cliArgs: string[]): AdapterL
   };
 }
 
-function wrapRemoteLaunch(cwd: string | undefined, cliArgs: string[]): AdapterLaunchSpec {
+function wrapRemoteLaunch(cwd: string | undefined, cliArgs: string[]): Command {
   const execCmd = `exec ${cliArgs.map(shellQuote).join(" ")}`;
   const trimmedCwd = cwd?.trim();
   const script = trimmedCwd ? `cd -- ${shellQuote(trimmedCwd)} && ${execCmd}` : execCmd;
@@ -143,12 +149,13 @@ async function maybeWrapPtyFilter(
 async function finalizeLaunch(
   options: AdapterLaunchOptions,
   cliArgs: string[],
+  policy: AdapterLaunchSpec["policy"],
 ): Promise<AdapterLaunchSpec> {
   if (options.remote) {
-    return wrapRemoteLaunch(options.cwd, cliArgs);
+    return { ...wrapRemoteLaunch(options.cwd, cliArgs), policy };
   }
   const wrappedArgs = await maybeWrapPtyFilter(options, cliArgs);
-  return wrapWithEnv(options, wrappedArgs);
+  return { ...wrapWithEnv(options, wrappedArgs), policy };
 }
 
 function mapClaudeOrAgyEffort(effort: EffortLevel): "low" | "medium" | "high" | "xhigh" | "max" {
@@ -236,11 +243,8 @@ const claudeAdapter: AgentAdapter = {
       args.push("--settings", buildClaudeSettings(options.rexAgentsBin));
     }
 
-    if (options.access === "read") {
-      args.push("--permission-mode", "plan", "--disallowed-tools", "Edit,Write,NotebookEdit,Bash");
-    } else if (options.access === "inspect") {
-      args.push("--disallowed-tools", "Edit,Write,NotebookEdit");
-    }
+    const policy = launchPolicy(options);
+    args.push(...policy.flags);
 
     if (options.model) {
       args.push("--model", options.model);
@@ -258,7 +262,7 @@ const claudeAdapter: AgentAdapter = {
       args.push(promptFileInstruction(options.promptFile));
     }
 
-    return finalizeLaunch(options, args);
+    return finalizeLaunch(options, args, policy);
   },
 };
 
@@ -273,10 +277,8 @@ const codexAdapter: AgentAdapter = {
       args.push("resume", options.continueSessionId);
     }
 
-    if (options.access !== "write") {
-      args.push("-s", "read-only", "-a", "never");
-    }
-    // Write workers follow the user's own Codex approval and sandbox config.
+    const policy = launchPolicy(options);
+    args.push(...policy.flags);
 
     if (options.model) {
       args.push("-m", options.model);
@@ -301,7 +303,7 @@ const codexAdapter: AgentAdapter = {
       args.push(promptArg);
     }
 
-    return finalizeLaunch(options, args);
+    return finalizeLaunch(options, args, policy);
   },
   buildQueueArgv(sessionId, message, binPath) {
     return [binPath, "queue", "--thread", sessionId, "--message", message];
@@ -314,11 +316,8 @@ const agyAdapter: AgentAdapter = {
   envBinKey: "REX_AGENTS_AGY",
   supportsNativeQueue: false,
   buildLaunch(options, binPath) {
-    const args: string[] = [
-      binPath,
-      "--mode",
-      options.access === "write" ? "accept-edits" : "plan",
-    ];
+    const policy = launchPolicy(options);
+    const args = [binPath, ...policy.flags];
 
     if (options.model) {
       args.push("--model", options.model);
@@ -336,7 +335,7 @@ const agyAdapter: AgentAdapter = {
         : promptFileInstruction(options.promptFile);
     args.push("-i", promptArg);
 
-    return finalizeLaunch(options, args);
+    return finalizeLaunch(options, args, policy);
   },
 };
 
@@ -358,11 +357,8 @@ const piAdapter: AgentAdapter = {
           PI_REPORTER_PATH,
         ];
 
-    if (options.access === "read") {
-      args.push("--tools", "read,grep,find,ls", "--no-mcp");
-    } else if (options.access === "inspect") {
-      args.push("--exclude-tools", "edit,write");
-    }
+    const policy = launchPolicy(options);
+    args.push(...policy.flags);
 
     if (options.model) {
       const slash = options.model.indexOf("/");
@@ -390,7 +386,7 @@ const piAdapter: AgentAdapter = {
       args.push(`@${options.promptFile}`);
     }
 
-    return finalizeLaunch(options, args);
+    return finalizeLaunch(options, args, policy);
   },
 };
 
@@ -401,13 +397,8 @@ const opencodeAdapter: AgentAdapter = {
   supportsNativeQueue: false,
   buildLaunch(options, binPath) {
     // --standalone runs a private server so REX_AGENT_RUN_ID stays scoped to this worker's plugin.
-    const args: string[] = [
-      binPath,
-      "mini",
-      "--standalone",
-      "--agent",
-      options.access === "write" ? "build" : "plan",
-    ];
+    const policy = launchPolicy(options);
+    const args = [binPath, "mini", "--standalone", ...policy.flags];
 
     if (options.model) {
       args.push("--model", options.model);
@@ -422,7 +413,7 @@ const opencodeAdapter: AgentAdapter = {
         : promptFileInstruction(options.promptFile);
     args.push("--prompt", promptArg);
 
-    return finalizeLaunch(options, args);
+    return finalizeLaunch(options, args, policy);
   },
 };
 
@@ -434,13 +425,8 @@ const copilotAdapter: AgentAdapter = {
   buildLaunch(options, binPath) {
     const args: string[] = [binPath, "--name", options.name, "--no-auto-update"];
 
-    if (options.access === "read") {
-      args.push("--plan", "--deny-tool", "write", "--deny-tool", "shell");
-    } else if (options.access === "inspect") {
-      args.push("--deny-tool", "write", "--allow-all-paths");
-    } else {
-      args.push("--allow-all");
-    }
+    const policy = launchPolicy(options);
+    args.push(...policy.flags);
 
     if (options.model) {
       args.push("--model", options.model);
@@ -458,7 +444,7 @@ const copilotAdapter: AgentAdapter = {
         : promptFileInstruction(options.promptFile);
     args.push("-i", promptArg);
 
-    return finalizeLaunch(options, args);
+    return finalizeLaunch(options, args, policy);
   },
 };
 
