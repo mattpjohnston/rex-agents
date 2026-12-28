@@ -165,8 +165,8 @@ Both `rex-agents run` and `rex-agents send` accept prompt text in four ways:
 Run an ephemeral cross-model review with a single-quoted heredoc:
 
 ```sh
-rex-agents run codex --name review --access read <<'EOF'
-Review the current diff for race conditions.
+rex-agents run codex --name review --access inspect <<'EOF'
+Review the current diff for race conditions without editing files.
 Check `$HOME` path handling and backtick quoting.
 EOF
 ```
@@ -174,7 +174,7 @@ EOF
 Run a review from a prompt file:
 
 ```sh
-rex-agents run claude --name audit --access read --file /tmp/review-prompt.md
+rex-agents run claude --name audit --access inspect --file /tmp/review-prompt.md
 ```
 
 Start a persistent worker in an isolated git worktree and send a follow-up prompt:
@@ -200,6 +200,25 @@ List configured remote Rex hosts and spawn a background worker on a remote host:
 rex-agents hosts
 rex-agents run codex --host ws --name remote-build --bg "Run the full test suite"
 ```
+
+### Worker access
+
+Use `--access inspect` for reviews and investigations. Ask the worker to report findings without changing files. Use `write` (the default) for implementation and reserve `read` for explicitly restricted tasks. MCP uses the same `access` values. A new run with `--continue` inherits the previous role unless you specify another.
+
+| Harness     | `read`                                         | `inspect` by default           | `write` by default | Local YOLO for `inspect` and `write` |
+| ----------- | ---------------------------------------------- | ------------------------------ | ------------------ | ------------------------------------ |
+| Claude Code | Plan without Bash, Edit, Write or NotebookEdit | No Edit, Write or NotebookEdit | Native defaults    | Bypass permissions                   |
+| Codex       | Read-only sandbox, never ask                   | Read-only sandbox, never ask   | Native defaults    | Bypass approvals and sandbox         |
+| Pi          | Only read, grep, find and ls, with MCP off     | No edit or write tools         | Native defaults    | Native tools                         |
+| Antigravity | Plan                                           | Plan                           | Accept edits       | Accept edits and skip permissions    |
+| OpenCode    | Plan                                           | Plan                           | Build              | Build with native permissions        |
+| Copilot     | Plan without shell or write                    | No write tool, all paths       | Allow all          | Allow all                            |
+
+Set `"localYolo": true` in the user config only on a trusted machine. Local inspectors and writers can then execute commands and modify files with the user's privileges. Explicit `read` and remote launches keep their usual policies. Pi and OpenCode rely on native settings for approvals. OpenCode's `mini` interface requires a native allow policy for unattended use. Harness policies, extensions and mandatory confirmations can still apply.
+
+Access labels are not a portable isolation boundary. Shell tools can write files, and Plan mode varies by harness. The concurrent writer check uses the requested role. Use `write` and separate worktrees for parallel changes.
+
+Run `rex-agents inspect <worker>` to see the requested role and the policy, flags and tool restrictions recorded at launch (`worker.launchPolicy` in JSON). A reported permission mode comes from the last available turn hook. Live mode changes and tools added by extensions may differ. Older workers show an unknown launch policy. Changing the config affects new launches and relaunches. Sending to a live worker keeps its existing policy.
 
 ### Rex keybindings
 
@@ -236,6 +255,7 @@ Create `~/.config/rex-agents/config.json` to override default runtime settings. 
   "maxConcurrent": 6,
   "maxDepth": 2,
   "defaultLayout": "drawer",
+  "localYolo": false,
   "piNotifications": "compact",
   "piAutoWake": true,
   "suppressDoneNotifications": true,
@@ -250,6 +270,7 @@ Create `~/.config/rex-agents/config.json` to override default runtime settings. 
 | `maxConcurrent`             | `6`         | Maximum active workers allowed at once, from `1` to `20`.                                                                                     |
 | `maxDepth`                  | `2`         | Maximum nesting depth for recursive delegation, from `1` to `5`.                                                                              |
 | `defaultLayout`             | `"drawer"`  | Default pane layout (`drawer`, `split`, or `tab`).                                                                                            |
+| `localYolo`                 | `false`     | Request unrestricted tools and unattended permissions for local `inspect` and `write` workers.                                                |
 | `piNotifications`           | `"compact"` | `"full"` expands reports. `"silent"` hides successful batches. Failures stay visible; model content is unchanged.                             |
 | `piAutoWake`                | `true`      | Set to `false` to append results without requesting another model turn.                                                                       |
 | `suppressDoneNotifications` | `true`      | Rewrite worker OSC 7501 `done` status to `idle`/`clear` and drop OSC 777/9 desktop notifications while keeping `blocked` and `error` visible. |

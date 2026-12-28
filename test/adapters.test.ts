@@ -201,6 +201,54 @@ describe("buildAdapterLaunch and environment wrapping", () => {
   });
 });
 
+describe("local YOLO", () => {
+  const cases = [
+    ["claude", ["--permission-mode", "bypassPermissions"]],
+    ["codex", ["--dangerously-bypass-approvals-and-sandbox"]],
+    ["agy", ["--mode", "accept-edits", "--dangerously-skip-permissions"]],
+    ["pi", []],
+    ["opencode", ["--agent", "build"]],
+    ["copilot", ["--allow-all"]],
+  ] as const;
+
+  it.each(cases)("retains the shell and full tools on %s", async (agent, flags) => {
+    await createExecutableStub(binDir, agent);
+    const read = makeOptions({ agent, access: "read" });
+    expect(await buildAdapterLaunch({ ...read, localYolo: true })).toEqual(
+      await buildAdapterLaunch(read),
+    );
+    for (const access of ["inspect", "write"] as const) {
+      const spec = await buildAdapterLaunch(
+        makeOptions({ agent, access, localYolo: true, continueSessionId: "previous" }),
+      );
+      expect(spec.policy).toMatchObject({ access: "yolo", shell: "enabled", flags });
+      const { cliArgs } = stripEnvPrefix(spec.argv);
+      expect(cliArgs).toEqual(expect.arrayContaining([...flags]));
+      for (const denied of [
+        "--disallowed-tools",
+        "--tools",
+        "--no-mcp",
+        "--exclude-tools",
+        "--deny-tool",
+        "--plan",
+        "plan",
+        "read-only",
+        "-a",
+        "-s",
+      ]) {
+        expect(cliArgs).not.toContain(denied);
+      }
+    }
+  });
+
+  it("never forwards the local override to a remote host", async () => {
+    const opts = makeOptions({ agent: "claude", access: "inspect", remote: true });
+    const spec = await buildAdapterLaunch({ ...opts, localYolo: true });
+    expect(spec).toEqual(await buildAdapterLaunch(opts));
+    expect(spec.policy).toMatchObject({ access: "inspect", shell: "enabled" });
+  });
+});
+
 describe("claude adapter", () => {
   it("builds interactive command with inline Stop hook settings, access modes, effort, resume, and prompt", async () => {
     const customBin = "/tmp/it's a path/rex-agents.mjs";

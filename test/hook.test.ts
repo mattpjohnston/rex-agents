@@ -197,6 +197,7 @@ describe("handleStopHook", () => {
         session_id: "claude-sess-1",
         transcript_path: transcript,
         last_assistant_message: "Direct final message",
+        permission_mode: "bypassPermissions",
       }),
       { REX_AGENT_RUN_ID: WORKER_ID },
     );
@@ -219,6 +220,7 @@ describe("handleStopHook", () => {
       seq: 3,
       outcome: "completed",
       assistantText: "Direct final message",
+      permissionMode: "bypassPermissions",
       reason: null,
       sessionId: "claude-sess-1",
       transcriptPath: transcript,

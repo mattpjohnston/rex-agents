@@ -166,7 +166,7 @@ const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "rex_delegate",
     description:
-      "Spawn an ephemeral or persistent interactive CLI agent (claude, codex, pi, agy, opencode, copilot) inside Rex. Defaults to lifecycle='ephemeral', layout='drawer' (minimized), access='write'.",
+      "Spawn an ephemeral or persistent interactive CLI agent (claude, codex, pi, agy, opencode, copilot) inside Rex. Defaults to lifecycle='ephemeral', layout='drawer' (minimized), access='write'. Use inspect for reviews and read for explicitly restricted tasks. With localYolo enabled, local inspect and write workers get full tools.",
     inputSchema: RexDelegateSchema,
   },
   {

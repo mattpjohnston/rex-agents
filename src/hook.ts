@@ -303,12 +303,14 @@ export async function handleStopHook(
       }
     }
 
+    const permissionMode = firstNonEmptyString(payload, ["permission_mode", "permissionMode"]);
     const result: TurnResult = {
       version: 1,
       workerId,
       seq,
       outcome,
       assistantText,
+      ...(permissionMode ? { permissionMode } : {}),
       reason,
       sessionId,
       transcriptPath,

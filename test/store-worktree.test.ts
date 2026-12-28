@@ -102,6 +102,7 @@ describe("store and worktree", () => {
   it("persists workers, enforces write-once turn results, tracks takeover, and cleans old workers", async () => {
     const cfgDefault = await readConfig();
     expect(cfgDefault.maxConcurrent).toBe(6);
+    expect(cfgDefault.localYolo).toBe(false);
     expect(cfgDefault.defaultLayout).toBe("drawer");
     expect(cfgDefault.suppressDoneNotifications).toBe(true);
 

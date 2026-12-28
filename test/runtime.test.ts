@@ -20,6 +20,7 @@ import {
   delegateWorker,
   findWorker,
   inspectWorker,
+  formatWorkerInspection,
   listSessionWorkers,
   sanitizeName,
   sendToWorker,
@@ -1267,6 +1268,44 @@ describe("layout and runtime", () => {
     const cancelled = await cancelWorker("fedora-hang");
     expect(cancelled.status).toBe("cancelled");
     expect(cancelled.rex).toBeNull();
+  });
+
+  it("records the launched policy even when the config changes before inspection", async () => {
+    const config = join(rootDir, "config.json");
+    await writeFile(config, JSON.stringify({ localYolo: true }));
+    const run = await delegateWorker({
+      agent: "claude",
+      access: "inspect",
+      cwd: repoDir,
+      task: "review",
+    });
+    await writeFile(config, "{}");
+    const inspection = await inspectWorker(run.worker.id);
+    expect(inspection.worker.access).toBe("inspect");
+    expect(inspection.worker.launchPolicy).toMatchObject({
+      access: "yolo",
+      shell: "enabled",
+      flags: ["--permission-mode", "bypassPermissions"],
+    });
+    const text = formatWorkerInspection(inspection);
+    expect(text).toContain("requested=inspect");
+    expect(text).toContain("bypassPermissions");
+    expect(text).toContain("shell=enabled");
+    const restricted = await delegateWorker({
+      agent: "claude",
+      access: "read",
+      cwd: repoDir,
+      task: "review",
+    });
+    expect(restricted.worker.launchPolicy).toMatchObject({ access: "read", shell: "disabled" });
+    await writeFile(config, JSON.stringify({ localYolo: true }));
+    const continued = await delegateWorker({
+      agent: "claude",
+      continueFrom: restricted.worker.id,
+      cwd: repoDir,
+      task: "follow up",
+    });
+    expect(continued.worker.launchPolicy).toMatchObject({ access: "read", shell: "disabled" });
   });
 
   it("honors config.defaultLayout through rex_delegate when layout is omitted", async () => {
