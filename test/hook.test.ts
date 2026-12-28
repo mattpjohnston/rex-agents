@@ -274,6 +274,35 @@ describe("handleStopHook", () => {
     });
   });
 
+  it("returns the final Antigravity planner answer without tool results or thinking", async () => {
+    await writeWorker(makeWorkerRecord({ agent: "agy" }));
+    const transcriptPath = join(tempDir, "transcript_full.jsonl");
+    const entries = [
+      { type: "USER_INPUT", source: "USER_EXPLICIT", content: "Check" },
+      {
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        thinking: "private",
+        tool_calls: [{ name: "run_command" }],
+      },
+      { type: "GENERIC", source: "MODEL", status: "DONE", content: "command output" },
+      {
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        thinking: "private",
+        content: "All clear",
+      },
+      { type: "SYSTEM_MESSAGE", source: "MODEL", content: "metadata" },
+    ];
+    await writeFile(transcriptPath, entries.map((entry) => JSON.stringify(entry)).join("\n"));
+    await handleStopHook("agy-stop", JSON.stringify({ fullyIdle: true, transcriptPath }), {
+      REX_AGENT_RUN_ID: WORKER_ID,
+    });
+    expect((await readTurnResult(WORKER_ID, 1))?.assistantText).toBe("All clear");
+  });
+
   it("handles agy-stop fullyIdle check, terminationReason mapping, and state dir from env arg", async () => {
     const customState = join(tempDir, "custom-state");
     process.env.REX_AGENTS_STATE_DIR = customState;

@@ -90,6 +90,10 @@ function extractAssistantTextFromEntry(entry: unknown): string | null {
     }
   }
 
+  if (entry.type === "PLANNER_RESPONSE" && entry.source === "MODEL" && entry.status === "DONE") {
+    return extractTextFromContent(entry.content) || null;
+  }
+
   if (isRecord(entry.plannerResponse)) {
     const text = extractTextFromContent(
       entry.plannerResponse.modifiedResponse ?? entry.plannerResponse.response,
