@@ -417,7 +417,7 @@ const opencodeAdapter: AgentAdapter = {
     const trimmedModel = options.model?.trim() ?? "";
     if (trimmedModel) {
       args.push("--model", formatOpencodeModel(trimmedModel, options.effort));
-    } else if (options.effort && !options.continueSessionId) {
+    } else if (options.effort) {
       throw new Error(
         "OpenCode --effort requires --model <provider/model> (encoded as provider/model#variant)",
       );

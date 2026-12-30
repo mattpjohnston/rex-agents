@@ -27,7 +27,7 @@ import {
   takeoverWorker,
   waitForWorkers,
 } from "../src/runtime.ts";
-import { readTurnPointer, readWorker } from "../src/store.ts";
+import { readTurnPointer, readWorker, writeWorker } from "../src/store.ts";
 
 function git(cwd: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -1409,6 +1409,27 @@ describe("layout and runtime", () => {
     expect(relaunched.worker.turnSeq).toBe(2);
     expect(relaunched.worker.cwd).toBe(turn1.worker.repoRoot);
     await closeWorker("rollback-worker");
+  });
+
+  it("relaunches legacy persistent opencode workers saved with effort but no model", async () => {
+    process.env.REX_AGENTS_OPENCODE = fakeAgentPath;
+    const turn1 = await delegateWorker({
+      agent: "opencode",
+      name: "legacy-oc",
+      lifecycle: "persistent",
+      task: "first turn",
+      cwd: repoDir,
+    });
+    expect(turn1.worker.status).toBe("idle");
+
+    await closeWorker("legacy-oc");
+    const saved = await readWorker(turn1.worker.id);
+    await writeWorker({ ...saved, model: null, effort: "max" });
+
+    const resumed = await sendToWorker("legacy-oc", "resume after pane exit");
+    expect(resumed.worker.status).toBe("idle");
+    expect(resumed.worker.turnSeq).toBe(2);
+    await closeWorker("legacy-oc");
   });
 
   it("does not leave empty worker dirs on failed worktree validation and prints clean CLI errors", async () => {

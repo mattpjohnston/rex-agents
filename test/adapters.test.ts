@@ -702,21 +702,19 @@ describe("opencode adapter", () => {
       ).rejects.toThrow("OpenCode --effort requires --model");
     }
 
-    // Legacy persistent workers saved with effort but no model must still resume cleanly.
-    const resumedSpec = await ADAPTERS.opencode.buildLaunch(
-      makeOptions({
-        agent: "opencode",
-        access: "inspect",
-        effort: "max",
-        continueSessionId: "ses_legacy_123",
-        prompt: "Continue turn",
-      }),
-      "/usr/local/bin/opencode",
-    );
-    const resumedCli = stripEnvPrefix(resumedSpec.argv).cliArgs;
-    expect(modelFlagValue(resumedCli)).toBeUndefined();
-    expect(resumedCli).toContain("--session");
-    expect(resumedCli).toContain("ses_legacy_123");
+    // Explicit continuation (`run opencode --continue <worker> --effort ...`) without --model must still reject.
+    await expect(
+      ADAPTERS.opencode.buildLaunch(
+        makeOptions({
+          agent: "opencode",
+          access: "inspect",
+          effort: "max",
+          continueSessionId: "ses_continue_123",
+          prompt: "Continue turn",
+        }),
+        "/usr/local/bin/opencode",
+      ),
+    ).rejects.toThrow("OpenCode --effort requires --model");
   });
 });
 
