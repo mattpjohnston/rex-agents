@@ -158,7 +158,7 @@ async function finalizeLaunch(
   return { ...wrapWithEnv(options, wrappedArgs), policy };
 }
 
-function mapClaudeOrAgyEffort(effort: EffortLevel): "low" | "medium" | "high" | "xhigh" | "max" {
+function mapStandardEffort(effort: EffortLevel): "low" | "medium" | "high" | "xhigh" | "max" {
   if (effort === "off" || effort === "minimal") return "low";
   return effort;
 }
@@ -250,7 +250,7 @@ const claudeAdapter: AgentAdapter = {
       args.push("--model", options.model);
     }
     if (options.effort) {
-      args.push("--effort", mapClaudeOrAgyEffort(options.effort));
+      args.push("--effort", mapStandardEffort(options.effort));
     }
     if (options.continueSessionId) {
       args.push("--resume", options.continueSessionId, "--fork-session");
@@ -323,7 +323,7 @@ const agyAdapter: AgentAdapter = {
       args.push("--model", options.model);
     }
     if (options.effort) {
-      args.push("--effort", mapClaudeOrAgyEffort(options.effort));
+      args.push("--effort", mapStandardEffort(options.effort));
     }
     if (options.continueSessionId) {
       args.push("-r", options.continueSessionId);
@@ -391,10 +391,17 @@ const piAdapter: AgentAdapter = {
 };
 
 function formatOpencodeModel(model: string, effort?: EffortLevel | null): string {
-  if (!effort) return model;
-  const hash = model.indexOf("#");
-  const base = hash === -1 ? model : model.slice(0, hash);
-  return `${base}#${mapClaudeOrAgyEffort(effort)}`;
+  const trimmed = model.trim();
+  if (!effort) return trimmed;
+  const hash = trimmed.indexOf("#");
+  const base = (hash === -1 ? trimmed : trimmed.slice(0, hash)).trim();
+  const slash = base.indexOf("/");
+  if (slash <= 0 || slash === base.length - 1 || /\s/.test(base)) {
+    throw new Error(
+      "OpenCode --effort requires --model <provider/model> (encoded as provider/model#variant)",
+    );
+  }
+  return `${base}#${mapStandardEffort(effort)}`;
 }
 
 const opencodeAdapter: AgentAdapter = {
@@ -407,9 +414,10 @@ const opencodeAdapter: AgentAdapter = {
     const policy = launchPolicy(options);
     const args = [binPath, "mini", "--standalone", ...policy.flags];
 
-    if (options.model) {
-      args.push("--model", formatOpencodeModel(options.model, options.effort));
-    } else if (options.effort) {
+    const trimmedModel = options.model?.trim() ?? "";
+    if (trimmedModel) {
+      args.push("--model", formatOpencodeModel(trimmedModel, options.effort));
+    } else if (options.effort && !options.continueSessionId) {
       throw new Error(
         "OpenCode --effort requires --model <provider/model> (encoded as provider/model#variant)",
       );

@@ -88,7 +88,7 @@ export const COMMAND_USAGE: Record<CommandName, string> = {
     "  --bg                           Return immediately without waiting for completion",
     "  --keep-open                    Keep terminal pane open after exit",
     "  --model <model>                Override agent model",
-    "  --effort <level>               Effort level (off|minimal|low|medium|high|xhigh|max)",
+    "  --effort <level>               Effort level (off|minimal|low|medium|high|xhigh|max; OpenCode requires --model)",
     "  --continue <worker>            Resume by ID or name, inheriting access unless set",
     "  --cwd <dir>                    Working directory for the worker",
     "  --timeout <sec>                Turn timeout in seconds",

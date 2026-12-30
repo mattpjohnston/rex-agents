@@ -52,6 +52,11 @@ function stripEnvPrefix(argv: string[]): { envEntries: string[]; cliArgs: string
   return { envEntries, cliArgs: argv.slice(idx) };
 }
 
+function modelFlagValue(cliArgs: string[]): string | undefined {
+  const idx = cliArgs.indexOf("--model");
+  return idx === -1 ? undefined : cliArgs[idx + 1];
+}
+
 beforeEach(async () => {
   tempDir = await mkdtemp(join(tmpdir(), "rex-agents-adapters-"));
   binDir = join(tempDir, "bin");
@@ -627,52 +632,91 @@ describe("opencode adapter", () => {
     ]);
   });
 
-  it("encodes --effort onto --model as provider/model#variant and rejects effort without model", async () => {
-    const maxSpec = await ADAPTERS.opencode.buildLaunch(
-      makeOptions({
-        agent: "opencode",
-        access: "write",
+  it("encodes --effort onto --model as provider/model#variant, validates model, and preserves legacy resume", async () => {
+    const validCases: Array<{
+      model: string;
+      effort?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+      expected: string;
+    }> = [
+      {
         model: "opencode-go/deepseek-v4.1-flash",
         effort: "max",
-        prompt: "Implement feature",
-      }),
-      "/usr/local/bin/opencode",
-    );
-    expect(stripEnvPrefix(maxSpec.argv).cliArgs).toContain("opencode-go/deepseek-v4.1-flash#max");
-
-    const overrideSpec = await ADAPTERS.opencode.buildLaunch(
-      makeOptions({
-        agent: "opencode",
-        access: "write",
+        expected: "opencode-go/deepseek-v4.1-flash#max",
+      },
+      {
+        model: "opencode-go/deepseek-v4.1-flash",
+        effort: "minimal",
+        expected: "opencode-go/deepseek-v4.1-flash#low",
+      },
+      {
         model: "opencode-go/deepseek-v4.1-flash#high",
         effort: "off",
-        prompt: "Quick check",
-      }),
-      "/usr/local/bin/opencode",
-    );
-    expect(stripEnvPrefix(overrideSpec.argv).cliArgs).toContain(
-      "opencode-go/deepseek-v4.1-flash#low",
-    );
+        expected: "opencode-go/deepseek-v4.1-flash#low",
+      },
+      {
+        model: "openrouter/deepseek/deepseek-v4.1-flash#medium",
+        effort: "xhigh",
+        expected: "openrouter/deepseek/deepseek-v4.1-flash#xhigh",
+      },
+      {
+        model: "opencode-go/deepseek-v4.1-flash#high",
+        expected: "opencode-go/deepseek-v4.1-flash#high",
+      },
+    ];
 
-    const explicitVariantSpec = await ADAPTERS.opencode.buildLaunch(
+    for (const tc of validCases) {
+      const spec = await ADAPTERS.opencode.buildLaunch(
+        makeOptions({
+          agent: "opencode",
+          access: "write",
+          model: tc.model,
+          ...(tc.effort ? { effort: tc.effort } : {}),
+          prompt: "Implement feature",
+        }),
+        "/usr/local/bin/opencode",
+      );
+      expect(modelFlagValue(stripEnvPrefix(spec.argv).cliArgs)).toBe(tc.expected);
+    }
+
+    for (const badModel of [
+      undefined,
+      "",
+      "   ",
+      "#high",
+      "deepseek",
+      "opencode-go/",
+      "/flash",
+      "opencode-go / flash",
+    ]) {
+      await expect(
+        ADAPTERS.opencode.buildLaunch(
+          makeOptions({
+            agent: "opencode",
+            access: "write",
+            ...(badModel !== undefined ? { model: badModel } : {}),
+            effort: "max",
+            prompt: "Invalid model with effort",
+          }),
+          "/usr/local/bin/opencode",
+        ),
+      ).rejects.toThrow("OpenCode --effort requires --model");
+    }
+
+    // Legacy persistent workers saved with effort but no model must still resume cleanly.
+    const resumedSpec = await ADAPTERS.opencode.buildLaunch(
       makeOptions({
         agent: "opencode",
-        access: "write",
-        model: "opencode-go/deepseek-v4.1-flash#high",
-        prompt: "Run checks",
+        access: "inspect",
+        effort: "max",
+        continueSessionId: "ses_legacy_123",
+        prompt: "Continue turn",
       }),
       "/usr/local/bin/opencode",
     );
-    expect(stripEnvPrefix(explicitVariantSpec.argv).cliArgs).toContain(
-      "opencode-go/deepseek-v4.1-flash#high",
-    );
-
-    await expect(
-      ADAPTERS.opencode.buildLaunch(
-        makeOptions({ agent: "opencode", access: "write", effort: "max", prompt: "No model" }),
-        "/usr/local/bin/opencode",
-      ),
-    ).rejects.toThrow("OpenCode --effort requires --model");
+    const resumedCli = stripEnvPrefix(resumedSpec.argv).cliArgs;
+    expect(modelFlagValue(resumedCli)).toBeUndefined();
+    expect(resumedCli).toContain("--session");
+    expect(resumedCli).toContain("ses_legacy_123");
   });
 });
 
