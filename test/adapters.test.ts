@@ -1,7 +1,7 @@
 import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ADAPTERS,
   buildAdapterLaunch,
@@ -12,20 +12,6 @@ import {
 let tempDir: string;
 let binDir: string;
 let stateRoot: string;
-
-const savedEnv: Record<string, string | undefined> = {};
-const ENV_KEYS = [
-  "PATH",
-  "REX_AGENTS_STATE_DIR",
-  "REX_AGENTS_CONFIG",
-  "REX_AGENTS_REX",
-  "REX_AGENTS_BIN",
-  "REX_AGENTS_CLAUDE",
-  "REX_AGENTS_CODEX",
-  "REX_AGENTS_PI",
-  "REX_AGENTS_AGY",
-  "REX_AGENTS_PYTHON3",
-] as const;
 
 async function createExecutableStub(dir: string, name: string): Promise<string> {
   const full = join(dir, name);
@@ -67,36 +53,23 @@ function stripEnvPrefix(argv: string[]): { envEntries: string[]; cliArgs: string
 }
 
 beforeEach(async () => {
-  for (const key of ENV_KEYS) {
-    savedEnv[key] = process.env[key];
-  }
   tempDir = await mkdtemp(join(tmpdir(), "rex-agents-adapters-"));
   binDir = join(tempDir, "bin");
   stateRoot = join(tempDir, "state");
   await mkdir(binDir, { recursive: true });
   await mkdir(stateRoot, { recursive: true });
 
-  process.env.PATH = binDir;
-  process.env.REX_AGENTS_STATE_DIR = stateRoot;
-  delete process.env.REX_AGENTS_CONFIG;
-  delete process.env.REX_AGENTS_REX;
-  delete process.env.REX_AGENTS_BIN;
-  delete process.env.REX_AGENTS_CLAUDE;
-  delete process.env.REX_AGENTS_CODEX;
-  delete process.env.REX_AGENTS_PI;
-  delete process.env.REX_AGENTS_AGY;
-  delete process.env.REX_AGENTS_PYTHON3;
+  vi.stubEnv("PATH", binDir);
+  vi.stubEnv("REX_AGENTS_STATE_DIR", stateRoot);
+  vi.stubEnv("REX_AGENTS_CONFIG", undefined);
+  vi.stubEnv("REX_AGENTS_REX", undefined);
+  vi.stubEnv("REX_AGENTS_BIN", undefined);
+  vi.stubEnv("REX_AGENTS_PYTHON3", undefined);
+  for (const adapter of Object.values(ADAPTERS)) vi.stubEnv(adapter.envBinKey, undefined);
 });
 
 afterEach(async () => {
-  for (const key of ENV_KEYS) {
-    const value = savedEnv[key];
-    if (value === undefined) {
-      delete process.env[key];
-    } else {
-      process.env[key] = value;
-    }
-  }
+  vi.unstubAllEnvs();
   await rm(tempDir, { recursive: true, force: true });
 });
 

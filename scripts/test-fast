@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+suites=(test/adapters.test.ts test/cli.test.ts test/hook.test.ts test/mcp.test.ts)
+# Vitest accepts a missing filter if another one matches.
+for suite in "${suites[@]}"; do
+  if [[ ! -f "$suite" ]]; then
+    echo "Missing fast suite: $suite" >&2
+    exit 1
+  fi
+done
+exec pnpm -s test --no-allowOnly "${suites[@]}"
