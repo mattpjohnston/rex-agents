@@ -390,18 +390,29 @@ const piAdapter: AgentAdapter = {
   },
 };
 
+function formatOpencodeModel(model: string, effort?: EffortLevel | null): string {
+  if (!effort) return model;
+  const hash = model.indexOf("#");
+  const base = hash === -1 ? model : model.slice(0, hash);
+  return `${base}#${mapClaudeOrAgyEffort(effort)}`;
+}
+
 const opencodeAdapter: AgentAdapter = {
   kind: "opencode",
   defaultBin: "opencode",
   envBinKey: "REX_AGENTS_OPENCODE",
   supportsNativeQueue: false,
-  buildLaunch(options, binPath) {
+  async buildLaunch(options, binPath) {
     // --standalone runs a private server so REX_AGENT_RUN_ID stays scoped to this worker's plugin.
     const policy = launchPolicy(options);
     const args = [binPath, "mini", "--standalone", ...policy.flags];
 
     if (options.model) {
-      args.push("--model", options.model);
+      args.push("--model", formatOpencodeModel(options.model, options.effort));
+    } else if (options.effort) {
+      throw new Error(
+        "OpenCode --effort requires --model <provider/model> (encoded as provider/model#variant)",
+      );
     }
     if (options.continueSessionId) {
       args.push("--session", options.continueSessionId);

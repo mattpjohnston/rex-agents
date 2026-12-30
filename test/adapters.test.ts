@@ -626,6 +626,54 @@ describe("opencode adapter", () => {
       "Fix tests",
     ]);
   });
+
+  it("encodes --effort onto --model as provider/model#variant and rejects effort without model", async () => {
+    const maxSpec = await ADAPTERS.opencode.buildLaunch(
+      makeOptions({
+        agent: "opencode",
+        access: "write",
+        model: "opencode-go/deepseek-v4.1-flash",
+        effort: "max",
+        prompt: "Implement feature",
+      }),
+      "/usr/local/bin/opencode",
+    );
+    expect(stripEnvPrefix(maxSpec.argv).cliArgs).toContain("opencode-go/deepseek-v4.1-flash#max");
+
+    const overrideSpec = await ADAPTERS.opencode.buildLaunch(
+      makeOptions({
+        agent: "opencode",
+        access: "write",
+        model: "opencode-go/deepseek-v4.1-flash#high",
+        effort: "off",
+        prompt: "Quick check",
+      }),
+      "/usr/local/bin/opencode",
+    );
+    expect(stripEnvPrefix(overrideSpec.argv).cliArgs).toContain(
+      "opencode-go/deepseek-v4.1-flash#low",
+    );
+
+    const explicitVariantSpec = await ADAPTERS.opencode.buildLaunch(
+      makeOptions({
+        agent: "opencode",
+        access: "write",
+        model: "opencode-go/deepseek-v4.1-flash#high",
+        prompt: "Run checks",
+      }),
+      "/usr/local/bin/opencode",
+    );
+    expect(stripEnvPrefix(explicitVariantSpec.argv).cliArgs).toContain(
+      "opencode-go/deepseek-v4.1-flash#high",
+    );
+
+    await expect(
+      ADAPTERS.opencode.buildLaunch(
+        makeOptions({ agent: "opencode", access: "write", effort: "max", prompt: "No model" }),
+        "/usr/local/bin/opencode",
+      ),
+    ).rejects.toThrow("OpenCode --effort requires --model");
+  });
 });
 
 describe("copilot adapter", () => {
