@@ -9,6 +9,7 @@ import piReporter, {
   type PiExtensionContext,
   type PiSessionShutdownEvent,
 } from "../src/pi-reporter.ts";
+import { waitForWorkers } from "../src/runtime.ts";
 import { markTakenOver, readTurnResult, writeTurnPointer, writeWorker } from "../src/store.ts";
 import type { WorkerRecord } from "../src/types.ts";
 
@@ -548,6 +549,17 @@ describe("pi-reporter extension", () => {
 });
 
 describe("copilot-stop and opencode-stop hooks", () => {
+  it("preserves a Copilot cancellation across a duplicate success and repeated waits", async () => {
+    await writeWorker(makeWorkerRecord({ agent: "copilot" }));
+    for (const stopReason of ["cancelled", "completed"]) {
+      await handleStopHook("copilot-stop", JSON.stringify({ stopReason }), {
+        REX_AGENT_RUN_ID: WORKER_ID,
+      });
+      const [report] = await waitForWorkers([WORKER_ID]);
+      expect(report?.result).toMatchObject({ seq: 1, outcome: "aborted", reason: "cancelled" });
+    }
+  });
+
   it("extracts assistant.message from Copilot events.jsonl and writes turn result", async () => {
     await writeWorker(makeWorkerRecord({ agent: "copilot", turnSeq: 1 }));
     const transcript = join(tempDir, "events.jsonl");

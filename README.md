@@ -292,10 +292,11 @@ Run the full check suite from the repository root:
 ./scripts/check.sh
 ```
 
-The script runs five checks:
+For a quick subset while editing, run `./scripts/test-fast`. The full script runs six checks:
 
 - TypeScript typechecks with `pnpm -s typecheck`
 - Lint checks with `pnpm -s lint`
 - Format checks with `pnpm -s fmt:check`
 - Vitest tests with `pnpm -s test`
 - A second Vitest run with a minimal `PATH` that excludes `rex` and all agent CLIs
+- A smoke test that packs the CLI with `npm pack` and checks the unpacked entry point’s version
