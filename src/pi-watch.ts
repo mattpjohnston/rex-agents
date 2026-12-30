@@ -64,6 +64,7 @@ export interface PiWatchDeps {
   parentBlockId?: string | null;
   isWorkerChild?: boolean;
   settleTurn?: typeof settleBackgroundTurn;
+  watch?: (path: string, listener: () => void) => FSWatcher;
 }
 
 function plain(text: string) {
@@ -152,6 +153,7 @@ export function createPiWatchExtension(deps: PiWatchDeps = {}): (pi: PiWatchExte
     if (!parent) return;
     pi.registerMessageRenderer?.(RESULT, renderResult);
     const settle = deps.settleTurn ?? settleBackgroundTurn;
+    const watchFs = deps.watch ?? watch;
     let config = DEFAULT_CONFIG;
     let context: PiWatchContext | undefined;
     const delivered = new Set<string>();
@@ -180,7 +182,7 @@ export function createPiWatchExtension(deps: PiWatchDeps = {}): (pi: PiWatchExte
     function watchDir(path: string) {
       if (watches.has(path)) return;
       try {
-        const handle = watch(path, schedule);
+        const handle = watchFs(path, schedule);
         handle.on("error", () => {
           handle.close();
           watches.delete(path);
@@ -233,12 +235,18 @@ export function createPiWatchExtension(deps: PiWatchDeps = {}): (pi: PiWatchExte
       const liveBlocks = new Map<string, string>();
       const names = await readdir(root).catch(() => []);
       // The parent directory notification may precede worker.json on Linux.
-      for (const id of names)
-        if (WORKER_ID_RE.test(id) && !known.has(id)) watchDir(workerPaths(id).dir);
+      for (const id of names) {
+        if (!WORKER_ID_RE.test(id) || known.has(id)) continue;
+        const paths = workerPaths(id);
+        if (!existsSync(paths.record)) watchDir(paths.dir);
+      }
       const workers = await listWorkers();
       for (const w of workers) known.add(w.id);
-      for (const id of names)
-        if (WORKER_ID_RE.test(id) && !known.has(id)) dirs.add(workerPaths(id).dir);
+      for (const id of names) {
+        if (!WORKER_ID_RE.test(id) || known.has(id)) continue;
+        const dir = workerPaths(id).dir;
+        if (watches.has(dir)) dirs.add(dir);
+      }
       for (const w of workers) {
         if (w.parentBlockId !== parent || w.status === "taken_over" || w.status === "cancelled")
           continue;
