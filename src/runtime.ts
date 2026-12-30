@@ -1225,7 +1225,8 @@ export async function sendToWorker(
         sessionDir: paths.sessionDir,
         depth: worker.depth,
         model: worker.model,
-        effort: worker.effort,
+        // Legacy persistent OpenCode workers created before variant encoding may lack a model.
+        effort: worker.agent === "opencode" && !worker.model?.trim() ? null : worker.effort,
         continueSessionId: worker.sessionId,
         rexAgentsBin: defaultRexAgentsBin(),
         suppressDoneNotifications: config.suppressDoneNotifications,
