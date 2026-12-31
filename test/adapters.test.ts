@@ -189,57 +189,70 @@ describe("local YOLO", () => {
     ["copilot", ["--allow-all"]],
   ] as const;
 
-  it.each(cases)("retains the shell and full tools on %s", async (agent, flags) => {
-    await createExecutableStub(binDir, agent);
-    const read = makeOptions({ agent, access: "read" });
-    if (agent === "claude") {
-      const readYolo = await buildAdapterLaunch({ ...read, localYolo: true });
-      const expectedFlags = [
-        "--permission-mode",
-        "dontAsk",
-        "--allowed-tools",
-        "Read,Grep,Glob",
-        "--disallowed-tools",
-        "Edit,Write,NotebookEdit,Bash",
-      ];
-      expect(readYolo.policy).toMatchObject({
-        access: "read",
-        permissions: "dontAsk",
-        shell: "disabled",
-        tools: "allowed: Read,Grep,Glob; disabled: Edit,Write,NotebookEdit,Bash",
-        flags: expectedFlags,
-      });
-      const { cliArgs: readArgs } = stripEnvPrefix(readYolo.argv);
-      expect(readArgs).toEqual(expect.arrayContaining(expectedFlags));
-      expect(readArgs).not.toContain("plan");
-      expect(readArgs).not.toContain("bypassPermissions");
-    } else {
+  it.each(cases)(
+    "retains the shell and full tools for inspect and write on %s",
+    async (agent, flags) => {
+      await createExecutableStub(binDir, agent);
+      for (const access of ["inspect", "write"] as const) {
+        const spec = await buildAdapterLaunch(
+          makeOptions({ agent, access, localYolo: true, continueSessionId: "previous" }),
+        );
+        expect(spec.policy).toMatchObject({ access: "yolo", shell: "enabled", flags });
+        const { cliArgs } = stripEnvPrefix(spec.argv);
+        expect(cliArgs).toEqual(expect.arrayContaining([...flags]));
+        for (const denied of [
+          "--disallowed-tools",
+          "--tools",
+          "--no-mcp",
+          "--exclude-tools",
+          "--deny-tool",
+          "--plan",
+          "plan",
+          "read-only",
+          "-a",
+          "-s",
+        ]) {
+          expect(cliArgs).not.toContain(denied);
+        }
+      }
+    },
+  );
+
+  it.each(cases.filter(([agent]) => agent !== "claude"))(
+    "leaves read unchanged on %s",
+    async (agent) => {
+      await createExecutableStub(binDir, agent);
+      const read = makeOptions({ agent, access: "read" });
       expect(await buildAdapterLaunch({ ...read, localYolo: true })).toEqual(
         await buildAdapterLaunch(read),
       );
-    }
-    for (const access of ["inspect", "write"] as const) {
-      const spec = await buildAdapterLaunch(
-        makeOptions({ agent, access, localYolo: true, continueSessionId: "previous" }),
-      );
-      expect(spec.policy).toMatchObject({ access: "yolo", shell: "enabled", flags });
-      const { cliArgs } = stripEnvPrefix(spec.argv);
-      expect(cliArgs).toEqual(expect.arrayContaining([...flags]));
-      for (const denied of [
-        "--disallowed-tools",
-        "--tools",
-        "--no-mcp",
-        "--exclude-tools",
-        "--deny-tool",
-        "--plan",
-        "plan",
-        "read-only",
-        "-a",
-        "-s",
-      ]) {
-        expect(cliArgs).not.toContain(denied);
-      }
-    }
+    },
+  );
+
+  it("switches local claude read to dontAsk while keeping write and shell tools disabled", async () => {
+    await createExecutableStub(binDir, "claude");
+    const readYolo = await buildAdapterLaunch(
+      makeOptions({ agent: "claude", access: "read", localYolo: true }),
+    );
+    const expectedFlags = [
+      "--permission-mode",
+      "dontAsk",
+      "--allowed-tools",
+      "Read,Grep,Glob",
+      "--disallowed-tools",
+      "Edit,Write,NotebookEdit,Bash",
+    ];
+    expect(readYolo.policy).toMatchObject({
+      access: "read",
+      permissions: "dontAsk",
+      shell: "disabled",
+      tools: "allowed: Read,Grep,Glob; disabled: Edit,Write,NotebookEdit,Bash",
+      flags: expectedFlags,
+    });
+    const { cliArgs: readArgs } = stripEnvPrefix(readYolo.argv);
+    expect(readArgs).toEqual(expect.arrayContaining(expectedFlags));
+    expect(readArgs).not.toContain("plan");
+    expect(readArgs).not.toContain("bypassPermissions");
   });
 
   it("never forwards the local override to a remote host", async () => {
