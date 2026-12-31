@@ -56,7 +56,7 @@ For parallel writers or long tasks that may exceed a shell tool timeout, pass `-
 - Pass `--worktree` on the CLI, or `worktree: true` in MCP, whenever two write workers target the same git repository.
 - Use `--access inspect` (MCP `access: "inspect"`) for reviews, research, and audits. Tell the worker to report findings without changing files. Use `write` for implementation.
 - Reserve `--access read` for explicitly restricted tasks. It disables the shell in Claude, Pi and Copilot, uses a read-only sandbox in Codex, and selects Plan in Antigravity and OpenCode.
-- When `localYolo` is enabled, local `inspect` and `write` workers both have full tools. An inspector can modify files. Use `rex-agents inspect <worker>` to see the launch permissions, shell and tool restrictions.
+- When `localYolo` is enabled, local `inspect` and `write` workers both have full tools. An inspector can modify files. Local Claude `read` workers stay restricted (`dontAsk` with `Read,Grep,Glob` allowed and `Edit,Write,NotebookEdit,Bash` disabled) so reads outside the working directory do not prompt while unapproved tools stay denied. Use `rex-agents inspect <worker>` to see the launch permissions, shell and tool restrictions.
 - Respect the user's configured models and local CLI subscriptions.
 
 ## Quiet layout by default

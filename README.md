@@ -205,16 +205,16 @@ rex-agents run codex --host ws --name remote-build --bg "Run the full test suite
 
 Use `--access inspect` for reviews and investigations. Ask the worker to report findings without changing files. Use `write` (the default) for implementation and reserve `read` for explicitly restricted tasks. MCP uses the same `access` values. A new run with `--continue` inherits the previous role unless you specify another.
 
-| Harness     | `read`                                         | `inspect` by default           | `write` by default | Local YOLO for `inspect` and `write` |
-| ----------- | ---------------------------------------------- | ------------------------------ | ------------------ | ------------------------------------ |
-| Claude Code | Plan without Bash, Edit, Write or NotebookEdit | No Edit, Write or NotebookEdit | Native defaults    | Bypass permissions                   |
-| Codex       | Read-only sandbox, never ask                   | Read-only sandbox, never ask   | Native defaults    | Bypass approvals and sandbox         |
-| Pi          | Only read, grep, find and ls, with MCP off     | No edit or write tools         | Native defaults    | Native tools                         |
-| Antigravity | Plan                                           | Plan                           | Accept edits       | Accept edits and skip permissions    |
-| OpenCode    | Plan                                           | Plan                           | Build              | Build with native permissions        |
-| Copilot     | Plan without shell or write                    | No write tool, all paths       | Allow all          | Allow all                            |
+| Harness     | `read`                                                                                                     | `inspect` by default           | `write` by default | Local YOLO for `inspect` and `write` |
+| ----------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------ | ------------------ | ------------------------------------ |
+| Claude Code | Plan without Bash, Edit, Write or NotebookEdit (`dontAsk` with `Read,Grep,Glob` locally under `localYolo`) | No Edit, Write or NotebookEdit | Native defaults    | Bypass permissions                   |
+| Codex       | Read-only sandbox, never ask                                                                               | Read-only sandbox, never ask   | Native defaults    | Bypass approvals and sandbox         |
+| Pi          | Only read, grep, find and ls, with MCP off                                                                 | No edit or write tools         | Native defaults    | Native tools                         |
+| Antigravity | Plan                                                                                                       | Plan                           | Accept edits       | Accept edits and skip permissions    |
+| OpenCode    | Plan                                                                                                       | Plan                           | Build              | Build with native permissions        |
+| Copilot     | Plan without shell or write                                                                                | No write tool, all paths       | Allow all          | Allow all                            |
 
-Set `"localYolo": true` in the user config only on a trusted machine. Local inspectors and writers can then execute commands and modify files with the user's privileges. Explicit `read` and remote launches keep their usual policies. Pi and OpenCode rely on native settings for approvals. OpenCode's `mini` interface requires a native allow policy for unattended use. Harness policies, extensions and mandatory confirmations can still apply.
+Set `"localYolo": true` in the user config only on a trusted machine. Local inspectors and writers can then execute commands and modify files with the user's privileges. Explicit local Claude `read` workers keep `Bash`, `Edit`, `Write`, and `NotebookEdit` disabled and switch from `plan` to `dontAsk` with `--allowed-tools Read,Grep,Glob` so reads outside the working directory do not stall on prompts while unapproved tools (including MCP writes) stay denied; tools explicitly pre-allowed in Claude's own settings can still run. Other explicit `read` and remote launches keep their usual policies. Pi and OpenCode rely on native settings for approvals. OpenCode's `mini` interface requires a native allow policy for unattended use. Harness policies, extensions and mandatory confirmations can still apply.
 
 Access labels are not a portable isolation boundary. Shell tools can write files, and Plan mode varies by harness. The concurrent writer check uses the requested role. Use `write` and separate worktrees for parallel changes.
 
@@ -265,18 +265,18 @@ Create `~/.config/rex-agents/config.json` to override default runtime settings. 
 }
 ```
 
-| Field                       | Default     | Effect                                                                                                                                        |
-| --------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `maxConcurrent`             | `6`         | Maximum active workers allowed at once, from `1` to `20`.                                                                                     |
-| `maxDepth`                  | `2`         | Maximum nesting depth for recursive delegation, from `1` to `5`.                                                                              |
-| `defaultLayout`             | `"drawer"`  | Default pane layout (`drawer`, `split`, or `tab`).                                                                                            |
-| `localYolo`                 | `false`     | Request unrestricted tools and unattended permissions for local `inspect` and `write` workers.                                                |
-| `piNotifications`           | `"compact"` | `"full"` expands reports. `"silent"` hides successful batches. Failures stay visible; model content is unchanged.                             |
-| `piAutoWake`                | `true`      | Set to `false` to append results without requesting another model turn.                                                                       |
-| `suppressDoneNotifications` | `true`      | Rewrite worker OSC 7501 `done` status to `idle`/`clear` and drop OSC 777/9 desktop notifications while keeping `blocked` and `error` visible. |
-| `startMinimized`            | `true`      | Open new floating drawers minimized unless `visible` is true.                                                                                 |
-| `keepOpen`                  | `false`     | Keep ephemeral worker panes open after completion.                                                                                            |
-| `keepWorkersForDays`        | `30`        | Retention window in days for finished worker metadata, from `1` to `365`.                                                                     |
+| Field                       | Default     | Effect                                                                                                                                                                |
+| --------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `maxConcurrent`             | `6`         | Maximum active workers allowed at once, from `1` to `20`.                                                                                                             |
+| `maxDepth`                  | `2`         | Maximum nesting depth for recursive delegation, from `1` to `5`.                                                                                                      |
+| `defaultLayout`             | `"drawer"`  | Default pane layout (`drawer`, `split`, or `tab`).                                                                                                                    |
+| `localYolo`                 | `false`     | Request unrestricted tools and unattended permissions for local `inspect` and `write` workers, and `dontAsk` (`Read,Grep,Glob` only) for local Claude `read` workers. |
+| `piNotifications`           | `"compact"` | `"full"` expands reports. `"silent"` hides successful batches. Failures stay visible; model content is unchanged.                                                     |
+| `piAutoWake`                | `true`      | Set to `false` to append results without requesting another model turn.                                                                                               |
+| `suppressDoneNotifications` | `true`      | Rewrite worker OSC 7501 `done` status to `idle`/`clear` and drop OSC 777/9 desktop notifications while keeping `blocked` and `error` visible.                         |
+| `startMinimized`            | `true`      | Open new floating drawers minimized unless `visible` is true.                                                                                                         |
+| `keepOpen`                  | `false`     | Keep ephemeral worker panes open after completion.                                                                                                                    |
+| `keepWorkersForDays`        | `30`        | Retention window in days for finished worker metadata, from `1` to `365`.                                                                                             |
 
 Runtime state lives in `~/.local/state/rex-agents/`. Override that directory with `REX_AGENTS_STATE_DIR` or `XDG_STATE_HOME`.
 

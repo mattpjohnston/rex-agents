@@ -192,9 +192,32 @@ describe("local YOLO", () => {
   it.each(cases)("retains the shell and full tools on %s", async (agent, flags) => {
     await createExecutableStub(binDir, agent);
     const read = makeOptions({ agent, access: "read" });
-    expect(await buildAdapterLaunch({ ...read, localYolo: true })).toEqual(
-      await buildAdapterLaunch(read),
-    );
+    if (agent === "claude") {
+      const readYolo = await buildAdapterLaunch({ ...read, localYolo: true });
+      const expectedFlags = [
+        "--permission-mode",
+        "dontAsk",
+        "--allowed-tools",
+        "Read,Grep,Glob",
+        "--disallowed-tools",
+        "Edit,Write,NotebookEdit,Bash",
+      ];
+      expect(readYolo.policy).toMatchObject({
+        access: "read",
+        permissions: "dontAsk",
+        shell: "disabled",
+        tools: "allowed: Read,Grep,Glob; disabled: Edit,Write,NotebookEdit,Bash",
+        flags: expectedFlags,
+      });
+      const { cliArgs: readArgs } = stripEnvPrefix(readYolo.argv);
+      expect(readArgs).toEqual(expect.arrayContaining(expectedFlags));
+      expect(readArgs).not.toContain("plan");
+      expect(readArgs).not.toContain("bypassPermissions");
+    } else {
+      expect(await buildAdapterLaunch({ ...read, localYolo: true })).toEqual(
+        await buildAdapterLaunch(read),
+      );
+    }
     for (const access of ["inspect", "write"] as const) {
       const spec = await buildAdapterLaunch(
         makeOptions({ agent, access, localYolo: true, continueSessionId: "previous" }),
@@ -224,6 +247,15 @@ describe("local YOLO", () => {
     const spec = await buildAdapterLaunch({ ...opts, localYolo: true });
     expect(spec).toEqual(await buildAdapterLaunch(opts));
     expect(spec.policy).toMatchObject({ access: "inspect", shell: "enabled" });
+
+    const readOpts = makeOptions({ agent: "claude", access: "read", remote: true });
+    const readSpec = await buildAdapterLaunch({ ...readOpts, localYolo: true });
+    expect(readSpec).toEqual(await buildAdapterLaunch(readOpts));
+    expect(readSpec.policy).toMatchObject({
+      access: "read",
+      permissions: "plan",
+      shell: "disabled",
+    });
   });
 });
 
@@ -283,9 +315,22 @@ describe("claude adapter", () => {
       "Edit,Write,NotebookEdit",
     );
     expect(inspectArgs[inspectArgs.indexOf("--effort") + 1]).toBe("low");
-    expect(inspectArgs.at(-1)).toBe(
+    expect(inspectArgs.slice(-2)).toEqual([
+      "--",
       `Read and follow the instructions in ${makeOptions().promptFile}`,
+    ]);
+
+    const readLargePromptSpec = await ADAPTERS.claude.buildLaunch(
+      makeOptions({ agent: "claude", access: "read", prompt: "x".repeat(33_000) }),
+      "/stub/claude",
     );
+    const { cliArgs: readLargeArgs } = stripEnvPrefix(readLargePromptSpec.argv);
+    expect(readLargeArgs.slice(-4)).toEqual([
+      "--disallowed-tools",
+      "Edit,Write,NotebookEdit,Bash",
+      "--",
+      `Read and follow the instructions in ${makeOptions().promptFile}`,
+    ]);
 
     const largePromptSpec = await ADAPTERS.claude.buildLaunch(
       makeOptions({ agent: "claude", access: "write", effort: "max", prompt: "x".repeat(33_000) }),
@@ -294,9 +339,10 @@ describe("claude adapter", () => {
     const { cliArgs: largeArgs } = stripEnvPrefix(largePromptSpec.argv);
     expect(largeArgs).not.toContain("--disallowed-tools");
     expect(largeArgs[largeArgs.indexOf("--effort") + 1]).toBe("max");
-    expect(largeArgs.at(-1)).toBe(
+    expect(largeArgs.slice(-2)).toEqual([
+      "--",
       `Read and follow the instructions in ${makeOptions().promptFile}`,
-    );
+    ]);
   });
 });
 

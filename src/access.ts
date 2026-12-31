@@ -22,14 +22,35 @@ export function launchPolicy(options: {
   switch (options.agent) {
     case "claude": {
       if (full) return policy("bypassPermissions", ["--permission-mode", "bypassPermissions"]);
-      if (!review) return policy(defaults, []);
-      const denied = read ? "Edit,Write,NotebookEdit,Bash" : "Edit,Write,NotebookEdit";
-      return policy(
-        read ? "plan" : defaults,
-        [...(read ? ["--permission-mode", "plan"] : []), "--disallowed-tools", denied],
-        read ? "disabled" : "enabled",
-        "disabled: " + denied,
-      );
+      if (read) {
+        const denied = "Edit,Write,NotebookEdit,Bash";
+        if (!options.remote && options.localYolo) {
+          return policy(
+            "dontAsk",
+            [
+              "--permission-mode",
+              "dontAsk",
+              "--allowed-tools",
+              "Read,Grep,Glob",
+              "--disallowed-tools",
+              denied,
+            ],
+            "disabled",
+            `allowed: Read,Grep,Glob; disabled: ${denied}`,
+          );
+        }
+        return policy(
+          "plan",
+          ["--permission-mode", "plan", "--disallowed-tools", denied],
+          "disabled",
+          `disabled: ${denied}`,
+        );
+      }
+      if (review) {
+        const denied = "Edit,Write,NotebookEdit";
+        return policy(defaults, ["--disallowed-tools", denied], "enabled", `disabled: ${denied}`);
+      }
+      return policy(defaults, []);
     }
     case "codex":
       if (full) return policy("never, full access", ["--dangerously-bypass-approvals-and-sandbox"]);

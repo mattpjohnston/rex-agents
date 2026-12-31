@@ -1297,7 +1297,12 @@ describe("layout and runtime", () => {
       cwd: repoDir,
       task: "review",
     });
-    expect(restricted.worker.launchPolicy).toMatchObject({ access: "read", shell: "disabled" });
+    expect(restricted.worker.launchPolicy).toMatchObject({
+      access: "read",
+      permissions: "plan",
+      shell: "disabled",
+      flags: ["--permission-mode", "plan", "--disallowed-tools", "Edit,Write,NotebookEdit,Bash"],
+    });
     await writeFile(config, JSON.stringify({ localYolo: true }));
     const continued = await delegateWorker({
       agent: "claude",
@@ -1305,7 +1310,20 @@ describe("layout and runtime", () => {
       cwd: repoDir,
       task: "follow up",
     });
-    expect(continued.worker.launchPolicy).toMatchObject({ access: "read", shell: "disabled" });
+    expect(continued.worker.launchPolicy).toMatchObject({
+      access: "read",
+      permissions: "dontAsk",
+      shell: "disabled",
+      tools: "allowed: Read,Grep,Glob; disabled: Edit,Write,NotebookEdit,Bash",
+      flags: [
+        "--permission-mode",
+        "dontAsk",
+        "--allowed-tools",
+        "Read,Grep,Glob",
+        "--disallowed-tools",
+        "Edit,Write,NotebookEdit,Bash",
+      ],
+    });
   });
 
   it("honors config.defaultLayout through rex_delegate when layout is omitted", async () => {
