@@ -158,11 +158,13 @@ describe("pi-watch extension", () => {
   let tempDir = "";
   const prevStateDir = process.env.REX_AGENTS_STATE_DIR;
   const prevConfig = process.env.REX_AGENTS_CONFIG;
+  const prevWorkerRunId = process.env.REX_AGENT_RUN_ID;
 
   beforeEach(async () => {
     tempDir = await mkdtemp(join(tmpdir(), "rex-agents-pi-watch-"));
     process.env.REX_AGENTS_STATE_DIR = tempDir;
     process.env.REX_AGENTS_CONFIG = join(tempDir, "config.json");
+    delete process.env.REX_AGENT_RUN_ID;
   });
 
   afterEach(async () => {
@@ -173,6 +175,8 @@ describe("pi-watch extension", () => {
     }
     if (prevConfig === undefined) delete process.env.REX_AGENTS_CONFIG;
     else process.env.REX_AGENTS_CONFIG = prevConfig;
+    if (prevWorkerRunId === undefined) delete process.env.REX_AGENT_RUN_ID;
+    else process.env.REX_AGENT_RUN_ID = prevWorkerRunId;
     await rm(tempDir, { recursive: true, force: true });
   });
 
@@ -478,5 +482,16 @@ describe("pi-watch extension", () => {
     expect(h.messages[0]?.message.content).toContain("Late worker done.");
 
     await h.emit("session_shutdown");
+  });
+
+  it("stays inactive inside a worker pane when REX_AGENT_RUN_ID is set", async () => {
+    await publish(a);
+    process.env.REX_AGENT_RUN_ID = "deadbeef01234567";
+    const h = createHarness();
+    createPiWatchExtension({ parentBlockId: "block-parent" })(h.api);
+    await h.emit("session_start");
+    expect(h.renderers.size).toBe(0);
+    expect(h.messages).toHaveLength(0);
+    expect(h.widgets).toHaveLength(0);
   });
 });
