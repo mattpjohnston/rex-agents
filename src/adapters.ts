@@ -256,11 +256,12 @@ const claudeAdapter: AgentAdapter = {
       args.push("--resume", options.continueSessionId, "--fork-session");
     }
 
-    if (options.remote || canPassInlinePrompt(options.prompt, ["-"])) {
-      args.push("--", options.prompt);
-    } else {
-      args.push(promptFileInstruction(options.promptFile));
-    }
+    // Always terminate variadic --disallowed-tools so prompt text is never parsed as a tool name.
+    const promptArg =
+      options.remote || canPassInlinePrompt(options.prompt, ["-"])
+        ? options.prompt
+        : promptFileInstruction(options.promptFile);
+    args.push("--", promptArg);
 
     return finalizeLaunch(options, args, policy);
   },
